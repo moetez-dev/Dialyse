@@ -22,3 +22,29 @@ app/web/.next/
 
 # Local dev credentials (never commit)
 .dev-credentials
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Python environment
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+
+# Database backups
+*.sqlite3-*
+*.db
+
+# Generated and private files
+media/
+artifacts/
+data/evaluation/
+node_modules/
+.next/
+build/
+.dart_tool/
+*.log
