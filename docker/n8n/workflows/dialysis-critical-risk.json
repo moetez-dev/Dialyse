@@ -1,0 +1,371 @@
+{
+  "id": "55fe53c4-cb7c-43dc-b363-2212284527b4",
+  "name": "dialysis-critical-risk",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dialysis-critical-risk",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        220,
+        300
+      ],
+      "id": "42a15d34-0770-4ecc-8fa4-bb096edc8d86",
+      "webhookId": "4d34b858-9d66-41bc-8ab6-d96df3871183",
+      "name": "Critical risk webhook"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const envelope = $input.first().json;\nconst body = envelope.body && typeof envelope.body === 'object' && !Array.isArray(envelope.body)\n  ? envelope.body\n  : envelope;\nconst required = [\n  'alert_id', 'machine_id', 'seance_id', 'patient_id', 'parameter',\n  'danger_level', 'message', 'timestamp', 'ready', 'risque_critique', 'measurement',\n];\nconst missing = required.filter((key) => !Object.prototype.hasOwnProperty.call(body, key));\nconst invalid = [];\nfor (const key of ['alert_id', 'machine_id', 'seance_id', 'parameter', 'message']) {\n  if (typeof body[key] !== 'string' || body[key].trim() === '') invalid.push(key);\n}\nif (body.patient_id !== null && typeof body.patient_id !== 'string') invalid.push('patient_id');\nif (typeof body.timestamp !== 'string' || Number.isNaN(Date.parse(body.timestamp))) invalid.push('timestamp');\nif (!['HIGH', 'MEDIUM', 'LOW'].includes(body.danger_level)) invalid.push('danger_level');\nif (typeof body.ready !== 'boolean') invalid.push('ready');\nif (typeof body.risque_critique !== 'boolean') invalid.push('risque_critique');\nif (body.recommended_action !== undefined && typeof body.recommended_action !== 'string') invalid.push('recommended_action');\nconst measurement = body.measurement;\nif (!measurement || typeof measurement !== 'object' || Array.isArray(measurement)) {\n  invalid.push('measurement');\n} else {\n  const values = Object.values(measurement);\n  if (values.length === 0 || !values.some((value) => typeof value === 'number' && Number.isFinite(value))) {\n    invalid.push('measurement.values');\n  }\n  if (values.some((value) => value !== null && (typeof value !== 'number' || !Number.isFinite(value)))) {\n    invalid.push('measurement.values');\n  }\n}\nconst badRequest = (fields) => [{\n  json: {\n    valid: false,\n    statusCode: 400,\n    response: { accepted: false, workflow: 'dialysis-critical-risk', error: 'invalid_payload', fields: [...new Set(fields)] },\n  },\n}];\nif (missing.length || invalid.length) return badRequest([...missing, ...invalid]);\nif (body.danger_level !== 'HIGH' || body.ready !== true || body.risque_critique !== true) {\n  return [{\n    json: {\n      valid: false,\n      statusCode: 422,\n      response: { accepted: false, workflow: 'dialysis-critical-risk', error: 'not_critical' },\n    },\n  }];\n}\nreturn [{\n  json: {\n    valid: true,\n    alert_id: body.alert_id,\n    received_at: new Date().toISOString(),\n  },\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        300
+      ],
+      "id": "c1fd7c22-a9f1-440d-ae23-61191bb1f5a9",
+      "name": "Validate and classify"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "32a60488-88f4-4f4e-9ef8-9d6ecc77b675",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        700,
+        300
+      ],
+      "id": "f08c62a9-9b82-4488-bf3c-6e1d02c02de4",
+      "name": "Is critical payload valid?"
+    },
+    {
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "dialysis-critical-risk-processed",
+        "columns": {
+          "column": [
+            {
+              "name": "alert_id",
+              "type": "string"
+            },
+            {
+              "name": "received_at",
+              "type": "date"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        940,
+        180
+      ],
+      "id": "9e3b30ba-2b9f-45d0-81b7-4e5950bfe6ad",
+      "name": "Ensure idempotency table"
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "deleteRows",
+        "dataTableId": {
+          "__rl": true,
+          "value": "dialysis-critical-risk-processed",
+          "mode": "name"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "received_at",
+              "condition": "lt",
+              "keyValue": "={{ $now.minus({ days: 30 }).toISO() }}"
+            }
+          ]
+        },
+        "options": {
+          "dryRun": false
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        40
+      ],
+      "id": "d92a104f-b30e-4e8d-a5ef-812c9b475c0e",
+      "name": "Prune expired idempotency keys"
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "rowExists",
+        "dataTableId": {
+          "__rl": true,
+          "value": "dialysis-critical-risk-processed",
+          "mode": "name"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "alert_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate and classify').first().json.alert_id }}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        180
+      ],
+      "id": "5dbb6e0d-67da-4a63-a934-1cd12f897f1b",
+      "name": "Check for duplicate alert"
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "rowNotExists",
+        "dataTableId": {
+          "__rl": true,
+          "value": "dialysis-critical-risk-processed",
+          "mode": "name"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "alert_id",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate and classify').first().json.alert_id }}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        320
+      ],
+      "id": "8fc9ce98-c36d-4c96-8e02-2fc82e4eea01",
+      "name": "Check for new alert"
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "dialysis-critical-risk-processed",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "alert_id": "={{ $('Validate and classify').first().json.alert_id }}",
+            "received_at": "={{ $('Validate and classify').first().json.received_at }}"
+          }
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1450,
+        320
+      ],
+      "id": "eac6dc59-552f-4cec-90c1-bec1d2ccb92a",
+      "name": "Record first receipt"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.response }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}"
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        940,
+        440
+      ],
+      "id": "d05f8c46-e822-4a04-a7d4-06b349a8a50b",
+      "name": "Return validation error"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { accepted: true, duplicate: true, workflow: 'dialysis-critical-risk', alert_id: $('Validate and classify').first().json.alert_id, received_at: $('Validate and classify').first().json.received_at } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1450,
+        180
+      ],
+      "id": "2935bd12-2047-4335-9236-0391f4dd087e",
+      "name": "Return duplicate acknowledgement"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { accepted: true, duplicate: false, workflow: 'dialysis-critical-risk', alert_id: $('Validate and classify').first().json.alert_id, received_at: $('Validate and classify').first().json.received_at } }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1690,
+        320
+      ],
+      "id": "e8c0f84b-1c1e-42eb-93bd-9fe0c6a9d05a",
+      "name": "Return accepted acknowledgement"
+    }
+  ],
+  "connections": {
+    "Critical risk webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate and classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and classify": {
+      "main": [
+        [
+          {
+            "node": "Is critical payload valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is critical payload valid?": {
+      "main": [
+        [
+          {
+            "node": "Ensure idempotency table",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return validation error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ensure idempotency table": {
+      "main": [
+        [
+          {
+            "node": "Prune expired idempotency keys",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Check for duplicate alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Check for new alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check for duplicate alert": {
+      "main": [
+        [
+          {
+            "node": "Return duplicate acknowledgement",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check for new alert": {
+      "main": [
+        [
+          {
+            "node": "Record first receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record first receipt": {
+      "main": [
+        [
+          {
+            "node": "Return accepted acknowledgement",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "versionId": "a8c0c14d-03c3-4f98-86d2-73188c5d76b0"
+}

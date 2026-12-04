@@ -25,6 +25,7 @@ from monitoring.provenance import (
     is_simulated,
     marqueur_source,
 )
+from monitoring.notifications import build_critical_risk_payload
 
 logger = logging.getLogger(__name__)
 
@@ -201,31 +202,20 @@ def dispatch_n8n_critical_risk(alert_obj, measurement, seance):
     reportée dans la file de notifications (`NotificationOutbox`) afin qu'un
     envoi réussi ne soit pas répété par `process_notification_outbox`.
     """
-    n8n_url = getattr(settings, 'N8N_CRITICAL_RISK_WEBHOOK_URL', 'http://localhost:5678/webhook/dialysis-critical-risk')
-    payload = {
-        "machine_id": getattr(seance.machine, "machine_id", "M001") if seance.machine else "M001",
-        "seance_id": str(seance.id),
-        "patient_id": str(seance.patient.id) if seance.patient else None,
-        "parameter": alert_obj.alert_type,
-        "danger_level": alert_obj.danger_level,
-        "message": alert_obj.message,
-        "recommended_action": alert_obj.recommended_action,
-        "timestamp": alert_obj.timestamp.isoformat() if hasattr(alert_obj, 'timestamp') and alert_obj.timestamp else timezone.now().isoformat(),
-        "ready": True,
-        "risque_critique": True,
-        "measurement": {
-            "Qb": measurement.Debit_sang,
-            "PA": measurement.PA,
-            "PV": measurement.PV,
-            "PTM": measurement.PTM,
-            "UF_rate": measurement.Taux_UF,
-            "UF_volume": measurement.Volume_UF,
-            "Heparin": measurement.Heparine,
-        }
-    }
+    n8n_url = getattr(
+        settings,
+        "N8N_CRITICAL_RISK_WEBHOOK_URL",
+        "http://localhost:5678/webhook/dialysis-critical-risk",
+    )
+    payload = build_critical_risk_payload(alert_obj, measurement=measurement)
 
     try:
-        response = requests.post(n8n_url, json=payload, timeout=5)
+        response = requests.post(
+            n8n_url,
+            json=payload,
+            headers={"Idempotency-Key": payload["alert_id"]},
+            timeout=5,
+        )
         response.raise_for_status()
         logger.info("Critical alert webhook sent (status=%s)", response.status_code)
         _mark_outbox(alert_obj, "SENT", sent_at=timezone.now())
@@ -235,7 +225,11 @@ def dispatch_n8n_critical_risk(alert_obj, measurement, seance):
             component="n8n",
             severity="INFO",
             message="Webhook risque critique envoyé",
-            details={"status_code": response.status_code, "parameter": alert_obj.alert_type},
+            details={
+                "alert_id": payload["alert_id"],
+                "status_code": response.status_code,
+                "parameter": alert_obj.alert_type,
+            },
         )
         return True
     except requests.RequestException as exc:
@@ -248,7 +242,7 @@ def dispatch_n8n_critical_risk(alert_obj, measurement, seance):
             component="n8n",
             severity="ERROR",
             message=f"Échec d'envoi du webhook risque critique ({type(exc).__name__})",
-            details={"parameter": alert_obj.alert_type},
+            details={"alert_id": payload["alert_id"], "parameter": alert_obj.alert_type},
         )
         return False
 

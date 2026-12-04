@@ -1397,7 +1397,7 @@ export function DemoExperience() {
   const loadProfile = useCallback(async () => {
     setAuthState('loading');
     try {
-      const payload = await apiRequest('/api/profile/');
+      const payload = await apiRequest('/api/profile/', { timeoutMs: 10000 });
       setProfile(payload.data || payload.user || payload);
       setAuthState('authenticated');
       setAuthError('');

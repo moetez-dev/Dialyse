@@ -2,6 +2,9 @@ const djangoOrigin = process.env.DJANGO_API_ORIGIN || 'http://127.0.0.1:8000';
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  // The dev server is also opened through 127.0.0.1 in local Docker setups.
+  allowedDevOrigins: ['127.0.0.1'],
+
   // Django sert ses URL avec une barre oblique finale et renvoie une 301 quand
   // elle manque (APPEND_SLASH). Les réécritures de Next suppriment cette barre
   // en capturant :path*, ce qui provoquait une boucle de redirection sur /api/.

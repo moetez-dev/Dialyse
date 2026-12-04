@@ -221,6 +221,29 @@ ALERT_EXPLANATION_SCHEMA = {
     "required": ["fait_mesure", "incertitudes", "suggestions"],
 }
 
+# Explication bilingue (français + arabe) d'une alerte déjà calculée de
+# façon déterministe. Une seule requête produit les deux langues : cela
+# évite de doubler la latence et le coût d'un appel par langue.
+ALERT_EXPLANATION_BILINGUAL_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "fait_mesure_fr": {"type": "STRING"},
+        "fait_mesure_ar": {"type": "STRING"},
+        "incertitudes_fr": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "incertitudes_ar": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "suggestions_fr": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "suggestions_ar": {"type": "ARRAY", "items": {"type": "STRING"}},
+    },
+    "required": [
+        "fait_mesure_fr",
+        "fait_mesure_ar",
+        "incertitudes_fr",
+        "incertitudes_ar",
+        "suggestions_fr",
+        "suggestions_ar",
+    ],
+}
+
 SESSION_SUMMARY_SCHEMA = {
     "type": "OBJECT",
     "properties": {

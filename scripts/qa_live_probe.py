@@ -290,6 +290,16 @@ def main():
         res = get("/api/monitoring/live/", nurse)
         payload = res.json()
         sessions = payload.get("sessions") or []
+        # Une alerte encore ouverte (NEW/ACK) sur la seance reste prioritaire
+        # sur l'etat de la *derniere* mesure : une mesure OCR en echec ne doit
+        # pas masquer une alerte clinique non resolue. On exige donc le statut
+        # `unknown` uniquement lorsque la derniere mesure est invalide ET
+        # qu'aucune alerte active n'existe pour la seance.
+        alerts_by_session = {}
+        for alert in payload.get("alerts") or []:
+            session_id = alert.get("session_id")
+            if session_id:
+                alerts_by_session.setdefault(session_id, []).append(alert)
         coherent = True
         for session in sessions:
             metrics = session.get("metrics") or {}
@@ -297,7 +307,9 @@ def main():
             if has_value != bool(session.get("has_valid_measurement")):
                 coherent = False
             if session.get("validation_status") in ("INVALID", "EXTRACTION_FAILED"):
-                if session.get("status") != "unknown":
+                session_id = session.get("seance_id")
+                has_open_alert = bool(alerts_by_session.get(session_id))
+                if not has_open_alert and session.get("status") != "unknown":
                     coherent = False
         record("Coherence /api/monitoring/live/ (metriques et statut)", coherent)
 

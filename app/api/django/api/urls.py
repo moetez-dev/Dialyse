@@ -57,6 +57,10 @@ urlpatterns = [
     path("system-alerts/", views.api_system_alerts, name="api_system_alerts"),
     path("system-alerts/<int:alert_id>/ack/", views.api_system_alert_ack, name="api_system_alert_ack"),
 
+    # Six agents de surveillance (découverte, santé, exécution encadrée)
+    path("agents/", views.api_agents, name="api_agents"),
+    path("agents/<str:name>/run/", views.api_agent_run, name="api_agent_run"),
+
     # AI Agents & Workflows (n8n integration)
     path("agent/resume-seance/", views.api_agent_resume_seance, name="api_agent_resume_seance"),
     path("agent/superadmin/", views.api_agent_superadmin, name="api_agent_superadmin"),

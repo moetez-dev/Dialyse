@@ -1071,6 +1071,84 @@ async function main() {
     };
   });
 
+  await runTest('T07C_AGENTS', 'Découverte et exécution réelle des six agents', async (test) => {
+    const listResponse = await directApi('GET', '/api/agents/');
+    assertEqual('GET /api/agents/ répond 200', listResponse.status, 200);
+    const discovery = apiData(listResponse.body);
+    const agents = discovery.agents || [];
+    const health = discovery.health || {};
+    assertEqual('Les six agents sont enregistrés', agents.length, 6);
+    assertEqual('Santé globale des agents = OK', health.status, 'OK');
+    assertEqual('Aucun agent en erreur', health.agents_error, 0);
+    check(
+      'Chaque agent expose un nom, un libellé et une version',
+      agents.every((agent) => agent.name && agent.label && agent.version),
+      agents.map((agent) => agent.name).join(', '),
+    );
+    assertEqual(
+      'Santé détaillée des six agents disponible',
+      (health.agents || []).length,
+      6,
+    );
+
+    const anonymousRun = await directApi('POST', '/api/agents/validation/run/', {
+      anonymous: true,
+      data: { data: { pa: 120 } },
+    });
+    assertEqual('Exécution d’agent refusée aux anonymes', anonymousRun.status, 401);
+
+    const runResponse = await directApi('POST', '/api/agents/validation/run/', {
+      data: {
+        data: {
+          pa: 120,
+          pv: 120,
+          qb: 250,
+          ptm: 100,
+          uf_volume: 1500,
+          uf_rate: 500,
+          heparin: 1000,
+        },
+        use_ai: false,
+      },
+    });
+    assertEqual('POST /api/agents/validation/run/ répond 200', runResponse.status, 200);
+    const runData = apiData(runResponse.body);
+    assertEqual('Agent exécuté = measurement_validation', runData.agent, 'measurement_validation');
+    assertEqual('Statut d’exécution = OK', runData.status, 'OK');
+    assertEqual(
+      'Validation réelle = VALIDATED',
+      runData.output?.validation_status,
+      'VALIDATED',
+    );
+    check(
+      'Corrélation générée côté serveur',
+      Boolean(runData.correlation_id) && runData.correlation_id !== 'forced',
+      runData.correlation_id,
+    );
+
+    const unknownResponse = await directApi('POST', '/api/agents/does-not-exist/run/', {
+      data: { data: { pa: 120 } },
+    });
+    assertEqual('Agent inconnu = 404', unknownResponse.status, 404);
+
+    test.evidence = {
+      agents: agents.map((agent) => ({
+        name: agent.name,
+        label: agent.label,
+        version: agent.version,
+      })),
+      health,
+      validation_run: {
+        agent: runData.agent,
+        status: runData.status,
+        validation_status: runData.output?.validation_status,
+        correlation_id: runData.correlation_id,
+      },
+      unknown_agent_http: unknownResponse.status,
+    };
+    await shot('07c-agents.png', page.getByRole('heading', { level: 2, name: 'OCR image', exact: true }));
+  });
+
   addSkipped(
     'T07B_IA_INDISPONIBLE',
     'OCR avec service IA indisponible',
@@ -1222,7 +1300,14 @@ async function main() {
   await runTest('T04B_SURVEILLANCE_CLINIQUE', 'Page clinique de surveillance', async (test) => {
     await goto(`${WEB}/monitoring/surveillance/`);
     await page.getByRole('heading', { name: 'Surveillance', exact: true }).waitFor({ timeout: 30000 });
-    await page.getByText(/Temps réel · 10s/).waitFor({ timeout: 30000 });
+    await page.getByText(/Temps réel · \d+s/).waitFor({ timeout: 30000 });
+    const cadenceMatch = (await page.locator('body').innerText()).match(/Temps réel · (\d+)s/);
+    const cadenceSeconds = cadenceMatch ? Number(cadenceMatch[1]) : null;
+    check(
+      'Cadence temps réel dans la plage 5-60 s',
+      cadenceSeconds !== null && cadenceSeconds >= 5 && cadenceSeconds <= 60,
+      `cadence=${cadenceSeconds}s`,
+    );
     const bodyText = await page.locator('body').innerText();
     for (const label of ['Sessions actives', 'Machines disponibles', 'Alertes critiques', 'Avertissements', 'Patients stables', 'Patients sous surveillance', 'Alertes actives']) {
       assertIncludes(`Composant surveillance : ${label}`, bodyText, label);

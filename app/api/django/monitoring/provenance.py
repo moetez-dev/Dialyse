@@ -22,6 +22,7 @@ SOURCE_HTTP_PUSH = "HTTP_PUSH"            # push HTTP générique
 SOURCE_SIMULATION = "simulation"          # valeurs produites par un simulateur
 SOURCE_AI_UNAVAILABLE = "ai_unavailable"  # la source n'a pas pu être lue
 SOURCE_DEMO_IMAGE_UPLOAD = "DEMO_IMAGE_UPLOAD"
+SOURCE_DEMO_IMAGE_SYNTHETIC = "DEMO_IMAGE_SYNTHETIC"
 SOURCE_MQTT_IMAGE = "MQTT_IMAGE"
 
 #: Statuts de validation d'une mesure (LiveMeasurement.status_validation).
@@ -35,6 +36,7 @@ VALIDATION_AI_UNAVAILABLE = "AI_UNAVAILABLE"  # source illisible : aucune valeur
 SIMULATION_SOURCES = frozenset({
     SOURCE_SIMULATION,
     SOURCE_DEMO_IMAGE_UPLOAD,
+    SOURCE_DEMO_IMAGE_SYNTHETIC,
     "telemetry_sim",      # valeur par défaut historique de save_telemetry_measurement
     "simulateur",
     "simulated",

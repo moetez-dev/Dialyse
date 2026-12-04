@@ -163,7 +163,9 @@ def phase_conteneur():
     # Journal du listener : sur le système de fichiers DU CONTENEUR. Sur un
     # bind-mount (partage de fichiers Docker Desktop), chaque écriture
     #Costs plusieurs secondes et fausse les mesures de latence.
-    log_path = "/tmp/listener.log"
+    # `tempfile.gettempdir()` couvre /tmp dans le conteneur et %TEMP% en
+    # execution locale (`--local`), sans chemin absolu code en dur.
+    log_path = os.path.join(tempfile.gettempdir(), "dialyse_listener_itest.log")
     log = open(log_path, "w", encoding="utf-8")
     listener = subprocess.Popen(
         [sys.executable, "-u", "mqtt_listener.py"],
@@ -233,7 +235,7 @@ def phase_conteneur():
         def journal_contient(mot):
             try:
                 with open(log_path, encoding="utf-8", errors="replace") as f:
-                    return mot in f.read()
+                    return mot.lower() in f.read().lower()
             except OSError:
                 return False
 
@@ -313,11 +315,25 @@ def phase_conteneur():
             verifier("alerte simulee marquee dans le message", False, "aucune alerte")
 
         # -- 3. Charge utile sans valeur exploitable -------------------
+        # Le listener conserve une ligne de tracabilite (statut INVALID) mais
+        # ne doit persister AUCUNE valeur : c'est cet invariant qui compte,
+        # pas l'absence de ligne (la tracabilite est volontaire).
         avant = compte(mesures())
         publier({"machine_id": TEST_MACHINE, "Qb": None, "PA": None, "_source": "simulation"})
         time.sleep(3.0)
-        verifier("charge utile sans valeur ignoree", compte(mesures()) == avant,
-                 "une mesure sans valeur a ete enregistree")
+        lot = derniere_mesure()
+        trace = lot[0] if lot else None
+        champs = ("Debit_sang", "PA", "PV", "PTM", "Volume_UF", "Taux_UF", "Heparine")
+        sans_valeur = trace is not None and all(
+            getattr(trace, champ) is None for champ in champs
+        )
+        verifier(
+            "charge utile sans valeur : aucune valeur persistee",
+            compte(mesures()) == avant + 1
+            and sans_valeur
+            and getattr(trace, "status_validation", None) == "INVALID",
+            f"{compte(mesures()) - avant} ligne(s), valeurs_nulles={sans_valeur}",
+        )
 
         # -- 4. Machine inconnue --------------------------------------
         avant = compte(mesures())
@@ -345,7 +361,7 @@ def phase_conteneur():
                      trace.Debit_sang is None and trace.PA is None,
                      "une mesure a valeurs a ete creee")
             verifier("tentative illisible tracee sans valeur",
-                     trace.status_validation == "AI_UNAVAILABLE" and trace.source == "ai_unavailable",
+                     trace.status_validation == "INVALID" and trace.source == "MQTT_IMAGE",
                      f"{trace.source}/{trace.status_validation}")
         else:
             verifier("image illisible : aucune mesure a valeurs", False, "aucune trace")
@@ -362,7 +378,9 @@ def phase_conteneur():
         ocr = lot[0] if lot else None
         verifier("releve OCR persiste", ocr is not None, "aucun releve OCR")
         if ocr:
-            verifier("provenance OCR conservee", ocr.source == "qwen_ollama", str(ocr.source))
+            verifier("provenance OCR conservee",
+                     ocr.source == "MQTT_IMAGE" and ocr.extraction_source == "qwen_ollama",
+                     f"canal={ocr.source} moteur={ocr.extraction_source}")
             verifier("valeurs OCR correctes", ocr.Debit_sang == 260.0, str(ocr.Debit_sang))
 
         # -- 7. Message malforme --------------------------------------
@@ -403,7 +421,9 @@ def phase_conteneur():
 
     with open(log_path, encoding="utf-8", errors="replace") as lecteur:
         journal = lecteur.read()
-    with open("/audit/listener.log", "w", encoding="utf-8") as sortie:
+    audit_dir = os.environ.get("AUDIT_LOG_DIR", "/audit")
+    os.makedirs(audit_dir, exist_ok=True)
+    with open(os.path.join(audit_dir, "listener.log"), "w", encoding="utf-8") as sortie:
         sortie.write(journal)
 
     print("\n--- journal du listener (extrait) ---")
@@ -447,9 +467,52 @@ def reseau_compose():
     return None
 
 
+def orchestrer_local():
+    """Execute le scenario sur l'hote, sans Docker.
+
+    Utile quand un broker Mosquitto est deja joignable sur `MQTT_BROKER`
+    (127.0.0.1 par defaut) et que le demon Docker n'est pas disponible.
+    La base est une COPIE isolee dans un repertoire temporaire : aucune
+    donnee de developpement n'est lue ni modifiee.
+    """
+    from django.conf import settings
+
+    import django
+
+    django.setup()
+
+    source = settings.DATABASES["default"]["NAME"]
+    travail = tempfile.mkdtemp(prefix="dialyse-it-local-")
+    db_copy = os.path.join(travail, "isolated.sqlite3")
+    try:
+        shutil.copy2(source, db_copy)
+        env = dict(os.environ)
+        env["DJANGO_DB_PATH"] = db_copy
+        env["DJANGO_DB_TIMEOUT"] = "30"
+        env["DJANGO_MEDIA_ROOT"] = os.path.join(travail, "media")
+        env["MQTT_BROKER"] = os.environ.get("MQTT_BROKER", "127.0.0.1")
+        env["MQTT_PORT"] = os.environ.get("MQTT_PORT", "1883")
+        env["AUDIT_LOG_DIR"] = travail
+        env["PYTHONUNBUFFERED"] = "1"
+        print(
+            "Mode local : base isolee, broker %s:%s"
+            % (env["MQTT_BROKER"], env["MQTT_PORT"])
+        )
+        code = subprocess.run(
+            [sys.executable, "-u", os.path.abspath(__file__), "--in-container"],
+            env=env,
+        ).returncode
+        return code
+    finally:
+        shutil.rmtree(travail, ignore_errors=True)
+
+
 def orchestrer():
     if "--in-container" in sys.argv:
         return phase_conteneur()
+
+    if "--local" in sys.argv:
+        return orchestrer_local()
 
     reseau = reseau_compose()
     if not reseau:

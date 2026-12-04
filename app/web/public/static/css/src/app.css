@@ -9,7 +9,11 @@
  * Never edit app/web/public/static/css/index.css by hand — it is generated.
  * ------------------------------------------------------------------------- */
 
-@import "tailwindcss";
+/* Toutes les sources sont enregistrees explicitement plus bas : on desactive
+ * la detection automatique. Sans cela, le watcher scanne aussi
+ * `app/web/.next`, que Next.js supprime/reconstruit, ce qui tue `css:watch`
+ * (inotify_add_watch .../.next/dev/build/chunks). */
+@import "tailwindcss" source(none);
 
 /* Class-based dark mode: the <html> element carries `.dark`. */
 @custom-variant dark (&:is(.dark *));

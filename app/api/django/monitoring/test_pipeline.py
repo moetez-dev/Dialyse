@@ -10,6 +10,7 @@ verification avec les services reels est faite par les tests d'integration
 Chaque scenario verifie l'etat attendu, pas seulement un code HTTP.
 """
 
+import base64
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import Client, TestCase, override_settings
@@ -352,6 +354,56 @@ class ImagePipelineTests(PipelineTestCase):
         self.assertEqual(measurement.source, "DEMO_IMAGE_UPLOAD")
         self.assertEqual(measurement.extraction_source, "qwen_ollama")
         self.assertEqual(measurement.extraction_model, "qwen2.5vl:3b")
+
+    def _image_message(self, declared_source):
+        payload = {
+            "machine_id": "QA-M1",
+            "message_id": "qa-source-provenance",
+            "image_b64": base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii"),
+            "_source": declared_source,
+        }
+        return SimpleNamespace(
+            topic="dialysis/machine/QA-M1",
+            payload=json.dumps(payload).encode("utf-8"),
+        )
+
+    @patch("mqtt_listener.process_and_save_image")
+    def test_demo_upload_source_is_preserved_from_mqtt_json(self, mock_process):
+        """Regression : le listener ecrasait DEMO_IMAGE_UPLOAD par MQTT_IMAGE."""
+        message = self._image_message("DEMO_IMAGE_UPLOAD")
+
+        mqtt_listener.on_message(None, None, message)
+
+        mock_process.assert_called_once()
+        self.assertEqual(
+            mock_process.call_args.kwargs.get("source"), "DEMO_IMAGE_UPLOAD"
+        )
+
+    @patch("mqtt_listener.process_and_save_image")
+    def test_demo_synthetic_source_is_preserved_from_mqtt_json(self, mock_process):
+        message = self._image_message("DEMO_IMAGE_SYNTHETIC")
+
+        mqtt_listener.on_message(None, None, message)
+
+        mock_process.assert_called_once()
+        self.assertEqual(
+            mock_process.call_args.kwargs.get("source"), "DEMO_IMAGE_SYNTHETIC"
+        )
+
+    @patch("mqtt_listener.process_and_save_image")
+    def test_mqtt_image_cannot_spoof_a_clinical_source(self, mock_process):
+        """Une source clinique declaree par le client n'est pas acceptee."""
+        for declared in ("telemetry", "AI_OCR", "source_inconnue", ""):
+            with self.subTest(declared=declared):
+                mock_process.reset_mock()
+                message = self._image_message(declared)
+
+                mqtt_listener.on_message(None, None, message)
+
+                mock_process.assert_called_once()
+                self.assertEqual(
+                    mock_process.call_args.kwargs.get("source"), "MQTT_IMAGE"
+                )
 
     @patch("mqtt_listener.requests.post")
     def test_image_without_active_session_is_not_persisted(self, mock_post):
@@ -1040,3 +1092,79 @@ class HttpPushTests(PipelineTestCase):
         )
         self.assertEqual(res.status_code, 400)
         self.assertEqual(LiveMeasurement.objects.count(), 0)
+
+
+class AgentEnrichmentHookTests(PipelineTestCase):
+    """Branchement facultatif des six agents dans le listener MQTT.
+
+    Par defaut, l'ingestion reste strictement deterministe. Active, elle
+    enrichit les alertes sans jamais pouvoir faire echouer l'ingestion.
+    """
+
+    def _critical_payload(self, message_id):
+        return {
+            "machine_id": "QA-M1",
+            "message_id": message_id,
+            "Qb": 250,
+            "PA": 250,
+            "PV": 120,
+            "PTM": 100,
+            "UF_volume": 1500,
+            "UF_rate": 500,
+            "Heparin": 1000,
+        }
+
+    def test_34_enrichment_disabled_by_default(self):
+        self.assertFalse(mqtt_listener.AGENT_ENRICHMENT_ENABLED)
+        with patch(
+            "monitoring.agents.orchestration.run_alert_workflow"
+        ) as workflow:
+            self.assertTrue(
+                mqtt_listener.save_telemetry_measurement(
+                    self._critical_payload("qa-agent-1")
+                )
+            )
+        workflow.assert_not_called()
+        self.assertEqual(SeanceAlert.objects.filter(seance=self.seance).count(), 1)
+
+    def test_35_enrichment_runs_agents_and_still_persists_alert(self):
+        with patch.object(mqtt_listener, "AGENT_ENRICHMENT_ENABLED", True), patch.object(
+            mqtt_listener, "AGENT_ENRICHMENT_USE_AI", False
+        ):
+            self.assertTrue(
+                mqtt_listener.save_telemetry_measurement(
+                    self._critical_payload("qa-agent-2")
+                )
+            )
+
+        self.assertEqual(SeanceAlert.objects.filter(seance=self.seance).count(), 1)
+        self.assertTrue(
+            PipelineEvent.objects.filter(
+                component="agent.alert_supervisor"
+            ).exists()
+        )
+
+    def test_36_enrichment_failure_never_blocks_ingestion(self):
+        with patch.object(mqtt_listener, "AGENT_ENRICHMENT_ENABLED", True), patch(
+            "monitoring.agents.orchestration.run_alert_workflow",
+            side_effect=RuntimeError("agents down"),
+        ):
+            self.assertTrue(
+                mqtt_listener.save_telemetry_measurement(
+                    self._critical_payload("qa-agent-3")
+                )
+            )
+
+        # Le repli deterministe a bien cree l'alerte malgre la panne agents.
+        self.assertEqual(SeanceAlert.objects.filter(seance=self.seance).count(), 1)
+
+    def test_37_enrichment_keeps_message_id_deduplication(self):
+        payload = self._critical_payload("qa-agent-4")
+        with patch.object(mqtt_listener, "AGENT_ENRICHMENT_ENABLED", True), patch.object(
+            mqtt_listener, "AGENT_ENRICHMENT_USE_AI", False
+        ):
+            self.assertTrue(mqtt_listener.save_telemetry_measurement(payload))
+            self.assertFalse(mqtt_listener.save_telemetry_measurement(payload))
+        self.assertEqual(
+            LiveMeasurement.objects.filter(message_id="qa-agent-4").count(), 1
+        )

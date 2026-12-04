@@ -48,6 +48,7 @@ from monitoring.provenance import (
     SOURCE_AI_OCR,
     SOURCE_MQTT_IMAGE,
     SOURCE_TELEMETRY,
+    is_simulated,
     normalise_source_declaree,
 )
 
@@ -63,6 +64,18 @@ MQTT_USE_TLS = os.environ.get("MQTT_USE_TLS", "").lower() in ("1", "true", "yes"
 MQTT_CA_CERT = os.environ.get("MQTT_CA_CERT") or None
 AI_SERVICE_URL = os.environ.get("AI_SERVICE_URL", "http://127.0.0.1:8001/analyze/")
 AI_SERVICE_TIMEOUT = float(os.environ.get("AI_SERVICE_TIMEOUT_SECONDS", "10"))
+
+# Enrichissement par les six agents. Désactivé par défaut : l'ingestion MQTT
+# ne doit jamais dépendre d'un modèle ni d'un webhook. Quand il est activé,
+# la détection déterministe reste inchangée mais chaque alerte est en plus
+# expliquée (FR/AR) et un conseil est généré. `AGENT_ENRICHMENT_USE_AI=0`
+# permet de tester l'orchestration sans appel IA.
+AGENT_ENRICHMENT_ENABLED = os.environ.get(
+    "AGENT_ENRICHMENT_ENABLED", ""
+).lower() in ("1", "true", "yes", "on")
+AGENT_ENRICHMENT_USE_AI = os.environ.get(
+    "AGENT_ENRICHMENT_USE_AI", "1"
+).lower() not in ("0", "false", "no", "off")
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -145,6 +158,44 @@ def _already_processed(message_id: str) -> bool:
     if not message_id:
         return False
     return LiveMeasurement.objects.filter(message_id=message_id).exists()
+
+
+def _detect_alerts(measurement, correlation_id):
+    """Détection déterministe, avec enrichissement agents facultatif.
+
+    Par défaut, seule `monitoring.alerte.analyser_mesure` est appelée : aucun
+    appel IA ni réseau. Si `AGENT_ENRICHMENT_ENABLED` est vrai, le superviseur
+    d'agents exécute la même détection puis explique chaque alerte et produit
+    un conseil. Toute erreur d'enrichissement est journalisée et ne peut pas
+    empêcher l'ingestion : on retombe alors sur la détection déterministe.
+
+    Retourne une liste (les modèles d'alerte en mode standard, leur forme
+    sérialisée en mode enrichi) ; seul le nombre est utilisé par l'appelant.
+    """
+    if AGENT_ENRICHMENT_ENABLED:
+        try:
+            from monitoring.agents.orchestration import run_alert_workflow
+
+            result = run_alert_workflow(
+                measurement,
+                analyze=True,
+                notify=False,
+                use_ai=AGENT_ENRICHMENT_USE_AI,
+                correlation_id=correlation_id,
+            )
+            alerts = list((result.output or {}).get("alerts", []) or [])
+            logger.info(
+                "[AGENTS] enrichissement terminé (statut=%s, alertes=%d)",
+                result.status,
+                len(alerts),
+            )
+            return alerts
+        except Exception:  # l'enrichissement ne doit jamais bloquer l'ingestion
+            logger.exception(
+                "[AGENTS] enrichissement indisponible : détection déterministe seule"
+            )
+
+    return analyser_mesure(measurement) or []
 
 
 def _analyse_image(
@@ -446,7 +497,7 @@ def process_and_save_image(
     )
 
     # 6. Détection des alertes (seules les mesures exploitables sont évaluées)
-    alerts = analyser_mesure(measurement)
+    alerts = _detect_alerts(measurement, correlation_id)
     if alerts:
         logger.info("[DECISION] %d alerte(s) créée(s).", len(alerts))
     record_event(
@@ -581,7 +632,7 @@ def save_telemetry_measurement(data: dict) -> bool:
             details={"status": val_result["status"], "errors": val_result["errors"]},
         )
 
-        alerts = analyser_mesure(measurement)
+        alerts = _detect_alerts(measurement, correlation_id)
         logger.info(
             "[DB] Télémétrie enregistrée %s (machine=%s, alertes=%s)",
             measurement.id,
@@ -628,6 +679,21 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
             severity="ERROR",
             message=f"Échec de connexion au broker ({reason_code})",
         )
+
+
+def _resolve_image_source(data):
+    """Canal d'acquisition declare pour une image JSON.
+
+    Un upload de demonstration doit conserver ``DEMO_IMAGE_UPLOAD`` (ou
+    ``DEMO_IMAGE_SYNTHETIC``) sur la mesure, meme si l'OCR est realise par
+    Ollama. Seules les sources simulees (prefixe ``DEMO_``) sont acceptees
+    depuis la charge utile : un client MQTT ne doit pas pouvoir se declarer
+    source clinique attestee. Toute autre valeur retombe sur ``MQTT_IMAGE``.
+    """
+    declared, _provided = normalise_source_declaree(
+        (data or {}).get("_source"), defaut=SOURCE_MQTT_IMAGE
+    )
+    return declared if is_simulated(declared) else SOURCE_MQTT_IMAGE
 
 
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties=None):
@@ -684,7 +750,7 @@ def on_message(client, userdata, msg):
                     machine_id,
                     img_bytes,
                     message_id=_extract_message_id(data, msg.topic),
-                    source=SOURCE_MQTT_IMAGE,
+                    source=_resolve_image_source(data),
                 )
             else:
                 save_telemetry_measurement(data)

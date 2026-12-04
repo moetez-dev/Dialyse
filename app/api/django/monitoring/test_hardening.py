@@ -28,12 +28,18 @@ class NotificationOutboxTests(TestCase):
     @override_settings(N8N_CRITICAL_RISK_WEBHOOK_URL="http://n8n.test/webhook")
     @patch("monitoring.notifications.requests.post")
     def test_success_marks_notification_sent(self, post):
+        post.return_value.status_code = 202
         post.return_value.raise_for_status.return_value = None
         row = NotificationOutbox.objects.create(alert=self.alert, next_attempt_at=timezone.now())
         result = process_notification_outbox()
         row.refresh_from_db()
         self.assertEqual(result["sent"], 1)
         self.assertEqual(row.status, "SENT")
+        self.assertEqual(post.call_args.kwargs["json"]["alert_id"], str(self.alert.pk))
+        self.assertEqual(
+            post.call_args.kwargs["headers"]["Idempotency-Key"],
+            str(self.alert.pk),
+        )
 
     @override_settings(N8N_CRITICAL_RISK_WEBHOOK_URL="http://n8n.test/webhook")
     @patch("monitoring.notifications.requests.post")
@@ -113,6 +119,7 @@ class NotificationOutboxTests(TestCase):
     @override_settings(N8N_CRITICAL_RISK_WEBHOOK_URL="http://n8n.test/webhook")
     @patch("monitoring.notifications.requests.post")
     def test_sent_rows_are_never_resent(self, post):
+        post.return_value.status_code = 202
         post.return_value.raise_for_status.return_value = None
         NotificationOutbox.objects.create(alert=self.alert, next_attempt_at=timezone.now())
         first = process_notification_outbox()
@@ -127,6 +134,7 @@ class NotificationOutboxTests(TestCase):
     def test_outbox_is_idempotent_after_final_success(self, post):
         """Un message marque SENT n'est jamais renvoye, meme apres une
         interruption : l'alerte garde une seule livraison."""
+        post.return_value.status_code = 202
         post.return_value.raise_for_status.return_value = None
         row = NotificationOutbox.objects.create(alert=self.alert, next_attempt_at=timezone.now())
         process_notification_outbox()
@@ -167,6 +175,14 @@ class NotificationNoDuplicateDeliveryTests(TestCase):
                     alert__measurement_alerts__reading=self.measurement
                 )
                 self.assertEqual(row.status, "SENT")
+                self.assertEqual(
+                    direct_post.call_args.kwargs["json"]["alert_id"],
+                    str(row.alert_id),
+                )
+                self.assertEqual(
+                    direct_post.call_args.kwargs["headers"]["Idempotency-Key"],
+                    str(row.alert_id),
+                )
 
                 # La file ne renvoie pas une notification déjà livrée.
                 process_notification_outbox()

@@ -323,3 +323,100 @@ Rends UNIQUEMENT un objet JSON :
         "ai_generated": True,
         "disclaimer": AI_DISCLAIMER,
     }
+
+
+def _string_list(value):
+    """Normalise une liste de chaînes renvoyée par un modèle.
+
+    Les petits modèles locaux renvoient parfois une chaîne unique au lieu
+    d'un tableau (le schéma JSON n'est pas toujours contraint côté Ollama).
+    On conserve alors cette chaîne comme un élément au lieu de la perdre.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def explain_alert_bilingual(
+    *,
+    parameter: str,
+    severity: str,
+    measured_value,
+    unit: str,
+    threshold,
+    threshold_type: str,
+    facts: str,
+) -> dict:
+    """Explication d'une alerte en français ET en arabe (agent 3).
+
+    Une seule requête structurée produit les deux langues. Le modèle ne
+    décide de rien : il reformule des faits déjà calculés de façon
+    déterministe par `monitoring/alerte.py`. En cas d'échec de tous les
+    fournisseurs, `ok=False` ; l'appelant doit alors utiliser le repli
+    déterministe bilingue de l'agent (aucune valeur n'est inventée).
+    """
+    prompt = f"""
+Tu expliques une alerte de surveillance d'un générateur d'hémodialyse à du
+personnel soignant. Tu ne poses aucun diagnostic et tu ne donnes aucune
+consigne thérapeutique.
+
+Faits persistés (calcul déterministe, pas interprétable par le modèle) :
+- paramètre : {parameter}
+- valeur mesurée : {measured_value} {unit}
+- seuil déclenché : {threshold} ({threshold_type})
+- gravité : {severity}
+- contexte : {facts}
+
+Rends UNIQUEMENT un objet JSON contenant les six clés suivantes. Les textes
+français et arabes doivent exprimer exactement les mêmes faits ; ne rajoute
+aucune donnée absente ci-dessus :
+{{
+  "fait_mesure_fr": "phrase factuelle en français reprenant la mesure et le seuil",
+  "fait_mesure_ar": "الجملة الواقعية بالعربية تعيد القياس والعتبة",
+  "incertitudes_fr": ["limites de cette alerte (lecture OCR, inversion PA/PV, seuil non validé médicalement, ...)"],
+  "incertitudes_ar": ["حدود هذا التنبيه (قراءة OCR، انعكاس PA/PV، عتبة غير مصادق عليها طبياً، ...)"],
+  "suggestions_fr": ["vérifications possibles pour l'équipe — sans décision thérapeutique"],
+  "suggestions_ar": ["تحققات ممكنة للفريق — دون قرار علاجي"]
+}}
+"""
+    result = ai_provider.generate_json(
+        prompt,
+        schema=ai_provider.ALERT_EXPLANATION_BILINGUAL_SCHEMA,
+        temperature=0.0,
+        ollama_url=getattr(settings, "OLLAMA_CHAT_URL", None),
+        ollama_model=getattr(settings, "OLLAMA_MODEL", None),
+        ollama_timeout=float(getattr(settings, "OLLAMA_TIMEOUT_SECONDS", 60)),
+    )
+
+    if not result.ok or not isinstance(result.data, dict):
+        return {
+            "ok": False,
+            "error": result.error or "Aucun fournisseur IA n'a répondu",
+            "error_code": result.error_code,
+            "provider": result.provider,
+            "model": result.model,
+            "ai_generated": False,
+            "disclaimer": AI_DISCLAIMER,
+        }
+
+    data = result.data
+    return {
+        "ok": True,
+        "provider": result.provider,
+        "model": result.model,
+        "fr": {
+            "fait_mesure": str(data.get("fait_mesure_fr", "") or ""),
+            "incertitudes": _string_list(data.get("incertitudes_fr")),
+            "suggestions": _string_list(data.get("suggestions_fr")),
+        },
+        "ar": {
+            "fait_mesure": str(data.get("fait_mesure_ar", "") or ""),
+            "incertitudes": _string_list(data.get("incertitudes_ar")),
+            "suggestions": _string_list(data.get("suggestions_ar")),
+        },
+        "ai_generated": True,
+        "disclaimer": AI_DISCLAIMER,
+    }

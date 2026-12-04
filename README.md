@@ -133,10 +133,13 @@ assistant).
 
 ### Optional host services
 
-Two integrations run outside the stack and fail soft when absent:
+Ollama remains an optional host integration and fails soft when absent:
 
 - **Ollama** for image reading (`ollama serve` + `ollama pull qwen2.5vl:3b`).
-- **n8n** on port 5678 for critical-risk alert webhooks.
+
+n8n for critical-risk webhooks is part of the Compose stack. See
+[`docs/N8N_INTEGRATION.md`](docs/N8N_INTEGRATION.md) for the local encryption
+key setup, workflow import, and verification steps.
 
 ## Run without Docker
 

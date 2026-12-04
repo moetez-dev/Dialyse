@@ -10,11 +10,13 @@ from seances.models import Alert
 MAX_ATTEMPTS = 5
 
 
-def _payload(alert):
-    mirror = alert.measurement_alerts.order_by("-timestamp").first()
-    measurement = mirror.reading if mirror else None
+def build_critical_risk_payload(alert, measurement=None):
+    if measurement is None:
+        mirror = alert.measurement_alerts.order_by("-timestamp").first()
+        measurement = mirror.reading if mirror else None
     seance = alert.seance
     return {
+        "alert_id": str(alert.pk),
         "machine_id": getattr(seance.machine, "machine_id", None) if seance.machine else None,
         "seance_id": str(seance.id),
         "patient_id": str(seance.patient.id) if seance.patient else None,
@@ -57,10 +59,25 @@ def process_notification_outbox(limit=50, now=None):
             row.status = "DEAD_LETTER"
             row.last_error = "notification URL is not configured"
             row.save(update_fields=["status", "last_error", "updated_at"])
+            from monitoring.observability import record_event
+
+            record_event(
+                "NOTIFICATION",
+                component="n8n",
+                severity="ERROR",
+                message="Webhook risque critique non configuré",
+                details={"alert_id": str(row.alert_id), "status": "DEAD_LETTER"},
+            )
             result["dead_letter"] += 1
             continue
         try:
-            response = requests.post(url, json=_payload(row.alert), timeout=5)
+            payload = build_critical_risk_payload(row.alert)
+            response = requests.post(
+                url,
+                json=payload,
+                headers={"Idempotency-Key": payload["alert_id"]},
+                timeout=5,
+            )
             response.raise_for_status()
         except requests.RequestException as exc:
             row.attempts += 1
@@ -74,10 +91,32 @@ def process_notification_outbox(limit=50, now=None):
                 row.next_attempt_at = now + timedelta(seconds=delay)
                 result["retrying"] += 1
             row.save(update_fields=["attempts", "last_error", "status", "next_attempt_at", "updated_at"])
+            from monitoring.observability import record_event
+
+            record_event(
+                "NOTIFICATION",
+                component="n8n",
+                severity="ERROR",
+                message=f"Webhook risque critique en échec ({type(exc).__name__})",
+                details={
+                    "alert_id": str(row.alert_id),
+                    "attempt": row.attempts,
+                    "status": row.status,
+                },
+            )
             continue
         row.status = "SENT"
         row.sent_at = now
         row.last_error = None
         row.save(update_fields=["status", "sent_at", "last_error", "updated_at"])
+        from monitoring.observability import record_event
+
+        record_event(
+            "NOTIFICATION",
+            component="n8n",
+            severity="INFO",
+            message="Webhook risque critique envoyé par l'outbox",
+            details={"alert_id": str(row.alert_id), "status_code": response.status_code},
+        )
         result["sent"] += 1
     return result

@@ -2515,3 +2515,92 @@ def api_agent_superadmin(request):
         },
         status=200,
     )
+
+
+# --------------------------------------------------------------------------- #
+#  Six agents de surveillance : découverte, santé, exécution encadrée         #
+# --------------------------------------------------------------------------- #
+
+# Seules ces clés peuvent être transmises à un agent par l'API : aucune
+# exécution arbitraire de code, aucune injection d'objet interne.
+_AGENT_RUN_ALLOWED_KEYS = {
+    "measurement_id",
+    "alert_id",
+    "data",
+    "use_ai",
+    "analyze_alerts",
+    "advise",
+    "notify",
+    "process_pending",
+    "limit",
+}
+
+
+@api_auth_required
+def api_agents(request):
+    """GET /api/agents/ — liste des six agents et état de santé.
+
+    La santé est un diagnostic technique : elle ne contient aucune donnée
+    patient et reste consultable par le technicien.
+    """
+    if request.method != "GET":
+        return _json_err("GET required", status=405)
+    if not _has_role(
+        request.current_user, "Admin", "Docteur", "Infirmier", "Technicien"
+    ):
+        return _json_err("Forbidden", status=403)
+
+    from monitoring.agents.registry import health_report, list_agents
+
+    return _json_ok(
+        {
+            "agents": list_agents(),
+            "health": health_report(record=False),
+        }
+    )
+
+
+@csrf_exempt
+@api_auth_required
+def api_agent_run(request, name):
+    """POST /api/agents/<name>/run/ — exécution encadrée d'un agent.
+
+    Réservé à l'administrateur : un agent peut lire des mesures et écrire des
+    traces. Les paramètres acceptés sont limités à une liste blanche ; l'IA
+    est désactivée par défaut pour ne pas dépendre d'un fournisseur externe.
+    """
+    if request.method != "POST":
+        return _json_err("POST required", status=405)
+    if not _has_role(request.current_user, "Admin"):
+        return _json_err("Forbidden", status=403)
+
+    try:
+        body = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return _json_err("Invalid JSON")
+    if not isinstance(body, dict):
+        return _json_err("JSON object required")
+
+    from monitoring.agents.registry import get_agent, resolve_name
+
+    if resolve_name(name) is None:
+        return _json_err(f"Unknown agent: {name}", status=404)
+
+    payload = {
+        key: value
+        for key, value in body.items()
+        if key in _AGENT_RUN_ALLOWED_KEYS
+    }
+    if "data" in payload and not isinstance(payload["data"], dict):
+        return _json_err("`data` must be an object")
+    payload.setdefault("use_ai", False)
+
+    result = get_agent(name).run(**payload)
+    return JsonResponse(
+        {
+            "success": result.ok,
+            "agent": result.agent,
+            "data": result.as_dict(),
+        },
+        status=200,
+    )

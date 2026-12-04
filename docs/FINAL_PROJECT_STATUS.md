@@ -1,163 +1,177 @@
-# PFA-Dialyse — état final du projet
+# Final Project Status — PFA-Dialyse
 
-Date de finalisation : **2026-12-02**
-Branche : `main` · dernier commit : `a0d2aaf` · **aucun commit créé pendant cette finalisation**
+Date: 2026-12-04
+Status: **functional and demonstrable locally; Docker runtime validation pending the Docker daemon.**
 
----
-
-## 1. Verdict
-
-**La démonstration technique live est possible**, sur le périmètre suivant :
-
-- pile Docker Compose complète (web Next.js, API Django, service IA FastAPI, broker MQTT, listener) ;
-- authentification et contrôle d'accès ;
-- acquisition MQTT de télémétrie et d'images ;
-- OCR sur images **synthétiques** avec repli local Ollama ;
-- validation, persistance, alertes et cycle de vie des alertes ;
-- dashboard web et application mobile Flutter compilée/testée.
-
-**Elle n'est pas une validation clinique et n'est pas prête pour la production.** Les limites
-qui restent visibles pendant une démonstration sont détaillées dans
-[`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md) et résumées en §6.
-
-| Question | Réponse |
-|---|---|
-| Démo live sans erreur connue sur le parcours principal ? | **Oui**, avec les limites documentées |
-| Tous les services démarrent avec la configuration du dépôt ? | **Oui** (Docker Compose validé) |
-| OCR validé sur de vraies captures de générateur ? | **Non** — jeu synthétique uniquement |
-| n8n réellement déployé et testé ? | **Non** — webhook en échec tracé, sans blocage du pipeline |
-| Gemini réellement utilisable aujourd'hui ? | **Non de façon fiable** — erreurs externes 403/429/500 ; repli Ollama opérationnel |
-| Prêt pour un usage clinique ? | **Non** — aucune validation médicale, aucun jeu réel annoté |
+This report replaces the previous status document, which is preserved as
+`docs/FINAL_PROJECT_STATUS_LEGACY.md`.
 
 ---
 
-## 2. Architecture réellement exécutée
+## 1. Executive summary
 
-```text
-Navigateur / Flutter
-        │ HTTP (session Django)
-        ▼
-Next.js (3000) ──proxy──▶ Django (8000) ──▶ SQLite db.sqlite3
-                              │
-                              ├──▶ FastAPI IA (8001) ──▶ Gemini (externe, optionnel)
-                              │                     └──▶ Ollama hôte (11434, repli)
-                              │
-Raspberry / simulateur ──MQTT──▶ Mosquitto (1883/9001)
-                                      │
-                                      ▼
-                             Listener MQTT
-                                      │
-                                      ▼
-                         IA → validation → LiveMeasurement
-                                      │
-                                      ▼
-                              Moteur d'alertes → dashboard
-                                      │
-                                      └──▶ webhook n8n (non déployé)
-```
+The repository is in a working, test-backed state:
 
-Le modèle génératif ne décide jamais d'une conduite clinique. Les seuils sont évalués par du
-code déterministe dans `monitoring/alerte.py`; l'IA ne produit que des valeurs lues et une
-explication textuelle.
+- the Django backend passes its full suite (**352 tests, 1 intentional skip**);
+- the six monitoring agents are implemented, discoverable, executable and healthy (**6/6 OK**);
+- the MQTT pipeline was exercised end to end against a real broker (**23/23 checks**);
+- the AI/OCR path was measured live with **`qwen2.5vl:3b`** on synthetic panels (**6/6 images,
+  42/42 fields exact**);
+- Gemini is configured but blocked by the provider (HTTP 403 free tier); the documented Ollama
+  fallback works;
+- the Next.js frontend builds (**12/12 static pages**);
+- the Flutter app analyzes clean and passes **31/31 tests**;
+- the Docker Compose files validate statically, but the Docker daemon was **not running**, so
+  container health, restart persistence and container E2E could not be re-executed today.
+
+No feature, endpoint, model integration, agent, migration or database record was deleted or reset.
+Existing status documentation was preserved under a `_LEGACY` name.
 
 ---
 
-## 3. État des composants
+## 2. What works (verified)
 
-| Composant | Point d'entrée | État vérifié | Preuve |
+### Backend and data
+
+- Django 5.2.4 system check clean.
+- 352 tests pass; 1 intentional skip.
+- All apps and migrations present: accounts, machines, patients, seances, monitoring, api, core.
+- Deterministic validation, per-field status, PA/PV inversion detection, rules versioning.
+- Deterministic alerts with cooldown, escalation, idempotence, lifecycle and mirror alerts.
+- Durable notification outbox with retries, backoff, anti-duplicate and dead-letter handling.
+- Provenance separation: acquisition source vs OCR engine; simulation clearly labelled.
+- Correlation IDs and `PipelineEvent` observability.
+- Role-based API permissions; edge API key; admin-only agent execution.
+
+### Six agents
+
+| Agent | Health | Integration |
+|---|---|---|
+| `measurement_validation` | OK | delegates to `monitoring.validation` |
+| `alert_detection` | OK | delegates to `monitoring.alerte` |
+| `alert_analysis` | OK | bilingual FR/AR, deterministic guidance always present |
+| `advice_generation` | OK | AI advice with safe non-conclusive fallback |
+| `alert_supervisor` | OK | ordered workflow, dedup, status aggregation |
+| `notification` | OK | durable outbox, retries, dead-letter |
+
+- `GET /api/agents/` and `POST /api/agents/<name>/run/` are live and tested.
+- MQTT enrichment is opt-in and cannot break ingestion.
+- 42 new tests cover the agents, API and hook.
+
+### MQTT
+
+- Real local Mosquitto broker, isolated database, real listener process.
+- 23/23 checks: telemetry, provenance, validation, alerts, cooldown, simulation labelling,
+  no-value safety, unknown machine rejection, image failure safety, OCR persistence, malformed
+  message resilience, duplicate prevention.
+
+### AI / OCR
+
+- `qwen2.5vl:3b`: 6/6 synthetic panels, all 7 fields exact, MAE 0, valid JSON.
+- `qwen2.5:3b`: structured text and bilingual FR/AR explanations work.
+- Gemini: configured, key loads, live call returns 403 (free tier unavailable).
+- Fallback Gemini → Ollama verified with explicit `ollama_after_gemini_error`.
+- No fabricated values on failure: nulls plus explicit `FAILED`/`INVALID` statuses.
+
+### Frontend
+
+- Next.js 16.5.0 production build succeeds.
+- 12 static routes generated.
+- Django proxy, media proxy and legacy fallback configured; trailing-slash loop handled.
+
+### Mobile
+
+- Flutter analyze: no issues.
+- 31/31 unit/widget tests pass.
+- Feature-first architecture, Riverpod/Dio/go_router, secure storage.
+
+### Docker
+
+- Base `docker compose config` valid (exit 0).
+- Production overlay validates with required secrets (exit 0).
+- Prior full-stack E2E log shows 11/11 controls (2026-12-02).
+
+---
+
+## 3. What is degraded or unavailable
+
+| Item | Status | Impact | Mitigation |
 |---|---|---|---|
-| Web Next.js | `app/web` · port 3000 | **OK** | Build production réussi ; routes `/`, `/connexion/`, `/monitoring/surveillance/`, `/monitoring/dashboard/` en HTTP 200 |
-| API Django | `app/api/django` · port 8000 | **OK** | `manage.py check` sans erreur ; 276 tests OK ; migrations appliquées |
-| Service IA / OCR | `app/api/ai/qwen_api.py` · port 8001 | **OK avec repli** | `/health` → `status=ok`, `model_available=true`, modèle `qwen2.5vl:3b` |
-| Broker MQTT | `docker/mosquitto.conf` · 1883/9001 | **OK en développement** | Conteneur `dialyse-mqtt` démarré ; E2E 11/11 |
-| Listener MQTT | `app/api/mqtt/mqtt_listener.py` | **OK** | Télémétrie et images persistées ; doublons et payloads invalides rejetés |
-| Validation / persistance | `monitoring/validation.py` | **OK** | Statut par champ, provenance, aucune valeur inventée |
-| Alertes | `monitoring/alerte.py` | **OK** | Seuils, cooldown, aggravation, condition opposée, cycle de vie testés |
-| Application mobile | `app/mobile` | **OK (tests/build)** | `flutter test` 31/31 ; `flutter analyze` 0 erreur ; build web réussi |
-| n8n | webhook externe | **NON DÉPLOYÉ** | `ConnectionError` attendu et tracé ; workflow réel non testé |
-| Gemini | fournisseur externe | **DÉGRADÉ / BLOQUÉ** | 403/429/500 selon les appels ; repli Ollama validé |
+| Docker daemon | down on 2026-12-04 | no container start/health/restart/E2E | start Docker Desktop; runbook in `DOCKER_AUDIT.md` |
+| Gemini API | HTTP 403 free tier | external AI unavailable | Ollama fallback works and is labelled |
+| Real clinical OCR | not available | OCR accuracy only measured on synthetic panels | collect a labelled real dataset next |
+| GLM-OCR, SmolVLM-256M, PaddleOCR, Tesseract | not installed | cannot compare classical/small models | install and rerun the harness |
+| Raspberry Pi / camera | no hardware | edge path tested only with synthetic publishers | validate on device |
+| Frontend browser E2E | no suite | UI not functionally exercised in a browser | add Playwright smoke tests |
+| Flutter device E2E / release build | not run | mobile runtime not exercised on device | add integration_test + build |
+| n8n delivery | depends on Docker stack | webhook delivery not live-tested today | outbox logic covered by tests |
 
 ---
 
-## 4. Preuves de validation live (2026-12-02)
+## 4. Deliverables
 
-| Contrôle | Résultat |
-|---|---|
-| Suite Django complète (dans le conteneur `api`) | **276 tests — OK** (64,106 s) |
-| Sonde HTTP `scripts/qa_live_probe.py` | **20/20** |
-| Scénario MQTT `scripts/qa_e2e_stack.py` | **11/11** |
-| Évaluation OCR hôte (6 images synthétiques) | **0 échec / 6**, 7 champs à 100 % exact/tolérance, latence moyenne 3 315 ms |
-| Évaluation OCR Docker (Gemini → repli Ollama) | **0 échec / 6**, 7 champs à 100 %, latence moyenne 6 479 ms |
-| `flutter test` | **31/31** |
-| Build Next.js production | **Compiled successfully** |
-| Santé des conteneurs | `api` et `ai` healthy ; 6 services démarrés |
-| Accès anonyme aux routes cliniques | **401/403** sur tous les points d'entrée testés |
+All requested reports are in `docs/`:
 
-Les détails, commandes et sorties sont dans [`FINAL_TEST_REPORT.md`](FINAL_TEST_REPORT.md) et
-[`END_TO_END_VALIDATION.md`](END_TO_END_VALIDATION.md).
+| # | File | Content |
+|---:|---|---|
+| 1 | `COMPLETE_ARCHITECTURE.md` | system context, components, data flows, topology, safety rules |
+| 2 | `AGENTS_AUDIT.md` | six agents, contracts, health, API, hook, tests, limitations |
+| 3 | `AI_MODELS_COMPARISON.md` | installed/absent models, measured results, selection by environment |
+| 4 | `MODEL_COMPATIBILITY.md` | runtime matrix, env vars, schemas, fallback, edge profile |
+| 5 | `OCR_EVALUATION.md` | synthetic dataset, per-field results, latency, honest limitations |
+| 6 | `MQTT_INTEGRATION_REPORT.md` | broker/topics, local 23/23 run, Docker status, corrections |
+| 7 | `BACKEND_AUDIT.md` | apps, models, endpoints, security, tests, fixes |
+| 8 | `FRONTEND_AUDIT.md` | routes, build, proxy, warning, gaps |
+| 9 | `FLUTTER_AUDIT.md` | architecture, analyze, 31 tests, gaps |
+| 10 | `DOCKER_AUDIT.md` | services, config validation, daemon blocker, runbook |
+| 11 | `TEST_RESULTS.md` | every command/result, exact counts, limitations |
+| 12 | `FINAL_PROJECT_STATUS.md` | this document |
 
----
+Supporting evidence:
 
-## 5. Changements structurants de la finalisation
-
-- Convention **PA positive** (mmHg) alignée sur les trois simulateurs
-  (`app/api/mqtt/edge_client.py`, `simulator.py`, `mqtt_simulator.py`) et verrouillée par
-  `monitoring/test_simulator_conventions.py`.
-- Next.js mis à jour vers **16.5.0** (correctifs de sécurité).
-- Scripts de recette rendus portables hors Docker (`qa_live_probe.py`, `qa_e2e_stack.py`).
-- `qa_e2e_stack.py` attend désormais une **nouvelle** ligne image (jusqu'à 60 s) au lieu de
-  relire une ligne d'un run précédent.
-- Ajout de `scripts/publish_local_image.py` pour rejouer le chemin image sans matériel.
-- Documentation finale et rapport de stabilization Git ajoutés.
+- `artifacts/web_build_20261204.log`
+- `artifacts/flutter_test_20261204.log`
+- `artifacts/mqtt_local_integration_20261204.log`
+- `data/evaluation/synthetic/report_qwen25vl.json`
+- `data/evaluation/bilingual_probe.json`
+- `data/evaluation/gemini_probe.json`
+- `data/evaluation/fallback_probe.json`
 
 ---
 
-## 6. Conditions et limites à annoncer avant la démo
+## 5. Residual risks
 
-1. **n8n n'est pas déployé.** Une alerte critique produit un échec de webhook
-   `ConnectionError` dans les logs. Ce n'est pas un crash : le pipeline continue. Ne pas
-   promettre l'envoi réel d'une notification n8n.
-2. **Gemini n'est pas fiable aujourd'hui.** Le service tente Gemini puis bascule sur Ollama.
-   La démo doit être faite avec Ollama disponible
-   (`ollama serve`, modèle `qwen2.5vl:3b`). Sans Ollama, l'OCR échoue proprement
-   (`extraction_status=FAILED`, aucune valeur inventée).
-3. **L'OCR n'est validé que sur des images synthétiques.** Aucun jeu de captures réelles
-   annotées n'est disponible. Ne pas annoncer une précision clinique.
-4. **Pas de caméra ni de Raspberry réels.** Le chemin image est exercé par un fichier JPEG
-   publié sur MQTT. Le mode edge réel lit un `frame.jpg` existant.
-5. **Une séance « en cours » doit exister pour la machine utilisée.** Le listener ignore une
-   mesure ou une image s'il n'y a pas de séance active. La base locale actuelle possède une
-   séance active pour `M001`.
-6. **Le broker de développement accepte les connexions anonymes.** La configuration de
-   production existe (`docker/mosquitto.production.conf.example`) mais n'a pas été validée
-   de bout en bout.
-7. **Le port 1883 peut être occupé** par un Mosquitto local. Utiliser l'override documenté
-   ou arrêter le service local avec l'accord de son propriétaire.
-8. **Aucun identifiant de démonstration n'est publié.** Utiliser le compte local déjà
-   configuré ou créer un compte local avant la démo.
+1. **Clinical safety.** AI outputs are advisory. Critical decisions rely on deterministic rules and
+   human confirmation. Nothing in this audit constitutes clinical validation.
+2. **OCR generalisation.** A perfect synthetic score does not predict real-photo performance.
+3. **SQLite.** Suitable for a demonstrator, not for concurrent clinical production.
+4. **Docker runtime.** Static validity does not prove container startup, health or restart
+   resilience; this must be re-run with the daemon.
+5. **Small models.** 3B quantized models can be verbose or inconsistent; parsers are hardened but
+   outputs still require professional review.
+6. **Secrets.** `.env`, `.env.ai`, `.env.n8n` are local and git-ignored; production requires a
+   secret manager and non-default keys.
 
 ---
 
-## 7. État Git
+## 6. Next steps (priority order)
 
-- Branche `main`, HEAD `a0d2aaf`.
-- **Aucun commit, aucun push, aucun reset, aucun nettoyage destructif** effectué.
-- Le dépôt contient des modifications suivies et non suivies antérieures à cette
-  finalisation, dont `db.sqlite3` (suivi malgré `.gitignore`) et un `.venv` accidentellement
-  suivi.
-- La proposition de remise en ordre, sans exécution, est dans
-  [`FINAL_GIT_STABILIZATION.md`](FINAL_GIT_STABILIZATION.md).
+1. **Start Docker Desktop** and execute the runbook in `DOCKER_AUDIT.md`:
+   `docker compose up -d --build`, health checks, `qa_e2e_stack.py`, Docker-mode MQTT integration,
+   restart persistence.
+2. **Collect a real labelled dataset** of dialysis generator screens and rerun `evaluate_ocr.py`.
+3. **Install and compare** GLM-OCR, SmolVLM-256M, PaddleOCR and Tesseract with the same harness.
+4. **Add browser E2E** (Playwright) and **Flutter integration tests**; build a release artifact.
+5. **Add CI** for `manage.py check/test`, `npm run build`, `flutter analyze/test`,
+   `docker compose config`.
+6. **Move production database** to PostgreSQL and add resource limits/health checks to the Compose
+   stack.
 
 ---
 
-## 8. Documents de référence
+## 7. Bottom line
 
-| Document | Contenu |
-|---|---|
-| [`DEMO_GUIDE.md`](DEMO_GUIDE.md) | Commandes exactes, ordre de démarrage, URLs, scénario de démo |
-| [`FINAL_TEST_REPORT.md`](FINAL_TEST_REPORT.md) | Tous les tests exécutés, résultats et limites |
-| [`END_TO_END_VALIDATION.md`](END_TO_END_VALIDATION.md) | Preuves du parcours MQTT → IA → base → alertes |
-| [`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md) | Limites classées par impact |
-| [`FINAL_GIT_STABILIZATION.md`](FINAL_GIT_STABILIZATION.md) | Diagnostic Git et plan de commits proposé |
-| [`DATA_RELIABILITY_AND_AGENTS.md`](DATA_RELIABILITY_AND_AGENTS.md) | Contrats de fiabilité, alertes, supervision |
-| [`LOCAL_DEVELOPMENT_WINDOWS.md`](LOCAL_DEVELOPMENT_WINDOWS.md) | Runbook Windows historique (branche `feature/ui-overhaul`) |
+PFA-Dialyse can be demonstrated locally today: backend, agents, MQTT pipeline, AI/OCR, web build and
+mobile tests all run and are backed by measured evidence. The remaining gap is environmental —
+Docker Desktop is not running — plus the absence of real clinical images and edge hardware. Those
+gaps are documented, not hidden, and the commands needed to close them are provided.

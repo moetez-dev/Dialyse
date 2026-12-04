@@ -35,10 +35,14 @@ RUN pip install --no-cache-dir \
 COPY . /workspace
 COPY --from=css /workspace/app/web/public/static/css/index.css /workspace/app/web/public/static/css/index.css
 
-RUN chmod +x /workspace/docker/entrypoint.sh
+# Keep the entrypoint outside /workspace, which Compose bind-mounts from the
+# host. Normalize it because Windows checkouts can expose CRLF to the build.
+COPY docker/entrypoint.sh /usr/local/bin/dialyse-entrypoint
+RUN sed -i 's/\r$//' /usr/local/bin/dialyse-entrypoint \
+    && chmod +x /usr/local/bin/dialyse-entrypoint
 
 WORKDIR /workspace/app/api/django
 EXPOSE 8000 8001
 
-ENTRYPOINT ["/workspace/docker/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/dialyse-entrypoint"]
 CMD ["python", "manage.py", "runserver", "0.0.0.0:8000"]

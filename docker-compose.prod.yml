@@ -34,3 +34,16 @@ services:
       EDGE_API_KEY: "${EDGE_API_KEY:?définir EDGE_API_KEY pour la production}"
       MQTT_BROKER: "mqtt"
       MQTT_PORT: "1883"
+
+  notification-worker:
+    environment:
+      DJANGO_ENV: "production"
+      DJANGO_DEBUG: "False"
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?définir DJANGO_SECRET_KEY pour la production}"
+      EDGE_API_KEY: "${EDGE_API_KEY:?définir EDGE_API_KEY pour la production}"
+
+  n8n:
+    environment:
+      # L'éditeur n'est pas publié sur Internet; production doit le placer
+      # derrière un proxy HTTPS avant de l'ouvrir à des utilisateurs.
+      N8N_SECURE_COOKIE: "true"
