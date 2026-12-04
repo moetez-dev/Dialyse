@@ -41,6 +41,11 @@ class AlertsHistoryRemoteDatasource {
     await _apiClient.post('${ApiEndpoints.alertAck}$alertId/ack/');
   }
 
+  /// POST /api/alerts/{id}/start/ — prise en charge de l'alerte.
+  Future<void> startAlert(String alertId) async {
+    await _apiClient.post('${ApiEndpoints.alertStart}$alertId/start/');
+  }
+
   /// POST /api/alerts/{id}/resolve/  (monitoring alertes only)
   Future<void> resolveAlert(String alertId) async {
     await _apiClient.post('${ApiEndpoints.alertResolve}$alertId/resolve/');

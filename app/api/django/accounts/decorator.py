@@ -6,14 +6,20 @@ from .models import User
 def app_login_required(view_func):
     @wraps(view_func)
     def _wrapped(request, *args, **kwargs):
-        user_id = request.session.get("app_user_id")
+        # `request.session` n'existe pas sur une requete construite a la
+        # main (RequestFactory, appel direct de vue) : on traite alors
+        # l'absence de session comme une absence d'authentification, au lieu
+        # de lever une AttributeError.
+        session = getattr(request, "session", None)
+        user_id = session.get("app_user_id") if session is not None else None
         if not user_id:
             return redirect("accounts:login_view")
 
         try:
             request.current_user = User.objects.select_related("role").get(id=user_id)
         except User.DoesNotExist:
-            request.session.flush()
+            if session is not None:
+                session.flush()
             return redirect("accounts:login_view")
         if request.current_user.first_login:
             # Le nom de l'URL doit être EXACTEMENT celui de urls.py

@@ -40,6 +40,12 @@ urlpatterns = [
     ),
 
     path(
+        'alert/<uuid:alert_id>/start/',
+        views.start_alert,
+        name="start_alert"
+    ),
+
+    path(
         'alert/<uuid:alert_id>/resolve/',
         views.resolve_alert,
         name="resolve_alert"

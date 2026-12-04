@@ -1,0 +1,51 @@
+name: security-ci
+
+# Contrôles de sécurité légers, sans dépendance externe lourde :
+#   * vérification de configuration Django ;
+#   * suite de tests de sécurité / durcissement (autorisations, secrets,
+#     outbox, configuration de production) ;
+#   * détection d'éventuels fichiers sensibles suivis par Git.
+#
+# Ce workflow ne nécessite ni Ollama, ni n8n, ni matériel : les services
+# externes sont mockés dans les tests.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Installer les dépendances backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r app/api/requirements.txt
+
+      - name: Vérification Django
+        working-directory: app/api/django
+        run: python manage.py check
+
+      - name: Tests de sécurité et de durcissement
+        working-directory: app/api/django
+        run: |
+          python manage.py test api.test_security monitoring.test_hardening monitoring.test_ai_provider
+
+      - name: Refuser les fichiers sensibles suivis par Git
+        run: |
+          if git ls-files | grep -E '(^|/)\.env$|(^|/)\.env\.ai$'; then
+            echo "::error::Fichier sensible suivi par Git (secret ou base de données)."
+            exit 1
+          fi
+          if git ls-files | grep -E '\.sqlite3$' | grep -v '^db\.sqlite3$'; then
+            echo "::error::Base SQLite autre que la base de démonstration suivie par Git."
+            exit 1
+          fi
+          echo "Aucun fichier sensible suivi."

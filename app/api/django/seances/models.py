@@ -6,7 +6,7 @@ from machines.models import Machine
 
 class Seance(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    
+
     enumerated_status_seance = [
         ('planifiée', 'Planifiée'),
         ('en cours', 'En cours'),
@@ -70,7 +70,7 @@ class Seance(models.Model):
 # Héparine (UI/h) — normal : 0–2000, critique : >2500
     heparin_min         = models.FloatField(default=0)
     heparin_max         = models.FloatField(default=2000)
-    heparin_critical_high = models.FloatField(default=2500)    
+    heparin_critical_high = models.FloatField(default=2500)
 
     # ------------------------------------------------------------------ #
     #  DÉBIT D'IMAGE                                                       #
@@ -168,9 +168,22 @@ class Alert(models.Model):
     message          = models.TextField()
     danger_level     = models.CharField(max_length=10, choices=DANGER_LEVELS)
     recommended_action = models.TextField()
+
+    # Cycle de vie : NEW -> ACK -> IN_PROGRESS -> RESOLVED.
+    # 'IN_PROGRESS' dépasse 10 caractères, la colonne est donc élargie.
+    STATUS_NEW = 'NEW'
+    STATUS_ACK = 'ACK'
+    STATUS_IN_PROGRESS = 'IN_PROGRESS'
+    STATUS_RESOLVED = 'RESOLVED'
+
     status           = models.CharField(
-        max_length=10,
-        choices=[('NEW', 'Nouvelle'), ('ACK', 'Acquittée'), ('RESOLVED', 'Résolue')],
+        max_length=20,
+        choices=[
+            ('NEW', 'Nouvelle'),
+            ('ACK', 'Acquittée'),
+            ('IN_PROGRESS', 'En cours de traitement'),
+            ('RESOLVED', 'Résolue'),
+        ],
         default='NEW',
     )
     # Provenance du relevé qui a déclenché l'alerte.
@@ -179,6 +192,30 @@ class Alert(models.Model):
     # nécessaire, donc aucune migration n'est à appliquer sur une base
     # existante. Un modèle `source` dédié n'apporterait que de la
     # duplicité d'information.
+
+    # Traçabilité des actions : qui, quand, et pourquoi.
+    status_changed_at = models.DateTimeField(null=True, blank=True)
+    status_changed_by = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='seance_alert_actions',
+    )
+    status_note = models.TextField(null=True, blank=True)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolved_by = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='resolved_seance_alerts',
+    )
+
+    # Niveau d'escalade : incrémenté à chaque nouvelle alerte levée alors
+    # qu'une alerte antérieure du même type était encore ouverte.
+    escalation_level = models.IntegerField(default=0)
 
     class Meta:
         db_table = 'alerts'
@@ -196,12 +233,13 @@ class RapportSeance(models.Model):
         choices=[("normale", "Normale"), ("difficile", "Difficile")],
         default="normale",
     )
-    
- 
+
+
+
     class Meta:
-        
+
         verbose_name = "Rapport de séance"
         verbose_name_plural = "Rapports de séances"
- 
+
     def __str__(self):
         return self.nom_fichier

@@ -21,10 +21,12 @@ from django.http import JsonResponse
 from monitoring.models import Alerte
 
 
+@app_login_required
+@role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
 def live_alerts(request):
 
     alerts = Alerte.objects.filter(
-        status="NEW"
+        status__in=["NEW", "ACK", "IN_PROGRESS"]
     ).order_by("-timestamp")[:10]
 
 
@@ -137,6 +139,8 @@ from django.http import JsonResponse
 from django.utils import timezone
 
 
+@app_login_required
+@role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
 def live_data(request):
 
     sessions = []
@@ -203,7 +207,8 @@ def live_data(request):
         "alerts": alerts,
         "last_update": timezone.now()
     })
-@csrf_exempt
+@app_login_required
+@role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
 def real_monitoring(request):
     last = (
         LiveMeasurement.objects
@@ -230,6 +235,8 @@ def real_monitoring(request):
             }
         ]
     })
+@app_login_required
+@role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
 def push_measurement(request):
 
     if request.method != "POST":
@@ -315,31 +322,67 @@ from django.views.decorators.http import require_POST
 @app_login_required
 @role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
 def ack_alert(request, alert_id):
+    return _apply_alert_action(request, alert_id, "ack")
+
+
+@require_POST
+@app_login_required
+@role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
+def start_alert(request, alert_id):
+    return _apply_alert_action(request, alert_id, "start")
+
+
+@require_POST
+@app_login_required
+@role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
+def resolve_alert(request, alert_id):
+    return _apply_alert_action(request, alert_id, "resolve")
+
+
+def _apply_alert_action(request, alert_id, action):
+    """Applique une transition de cycle de vie et trace l'action.
+
+    Les regles (transitions autorisees, effet sur l'alerte mere) sont
+    centralisees dans monitoring.alerte : le Web et l'API se comportent donc
+    identiquement.
+    """
+    from monitoring.alerte import change_alert_status
+
+    try:
+        body = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    note = (body.get("note") or body.get("commentaire") or "").strip() or None
+
     alert = get_object_or_404(
         Alerte.objects.select_related("source_alert"),
         id=alert_id,
     )
-    if alert.status == "RESOLVED":
-        return JsonResponse(
-            {"success": False, "error": "Alerte déjà résolue"},
-            status=409,
-        )
-
-    with transaction.atomic():
-        alert.status = "ACK"
-        alert.save(update_fields=["status"])
-        if alert.source_alert_id:
-            alert.source_alert.status = "ACK"
-            alert.source_alert.save(update_fields=["status"])
-            Alerte.objects.filter(source_alert_id=alert.source_alert_id).exclude(
-                status="RESOLVED"
-            ).update(status="ACK")
-
+    try:
+        with transaction.atomic():
+            updated, message = change_alert_status(
+                alert, action, user=request.current_user, note=note
+            )
+    except ValueError as exc:
+        return JsonResponse({"success": False, "error": str(exc)}, status=409)
 
     return JsonResponse({
         "success": True,
-        "message": "Alerte acquittée"
+        "message": message,
+        "status": updated.status,
+        "status_changed_at": (
+            updated.status_changed_at.isoformat()
+            if updated.status_changed_at
+            else None
+        ),
+        "status_changed_by": (
+            updated.status_changed_by.username
+            if updated.status_changed_by
+            else None
+        ),
     })
+
+
 @app_login_required
 @role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
 def alerts_history(request):
@@ -367,39 +410,10 @@ def alerts_history(request):
             "total_alerts": alerts.count(),
             "new_alerts": alerts.filter(status="NEW").count(),
             "ack_alerts": alerts.filter(status="ACK").count(),
+            "in_progress_alerts": alerts.filter(status="IN_PROGRESS").count(),
             "resolved_alerts": alerts.filter(status="RESOLVED").count(),
         },
     )
-@require_POST
-@app_login_required
-@role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
-def resolve_alert(request, alert_id):
-
-    alert = get_object_or_404(
-        Alerte.objects.select_related("source_alert"),
-        id=alert_id
-    )
-
-    if alert.status == "RESOLVED":
-        return JsonResponse({
-            "success": True,
-            "message": "Alerte déjà résolue"
-        })
-
-    with transaction.atomic():
-        alert.status = "RESOLVED"
-        alert.save(update_fields=["status"])
-        if alert.source_alert_id:
-            alert.source_alert.status = "RESOLVED"
-            alert.source_alert.save(update_fields=["status"])
-            Alerte.objects.filter(source_alert_id=alert.source_alert_id).update(
-                status="RESOLVED"
-            )
-
-    return JsonResponse({
-        "success": True,
-        "message": "Alerte résolue"
-    })
 @app_login_required
 @role_required("Admin", "Docteur", "Infirmier", redirect_to="accounts:error")
 def seances_history(request):

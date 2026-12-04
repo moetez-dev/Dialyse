@@ -1,9 +1,9 @@
 import './globals.css';
 
 export const metadata = {
-  title: 'Dialyse Manager',
+  title: 'PFA-Dialyse',
   description:
-    "Dialyse Manager relève en continu les paramètres de chaque générateur, signale un écart dès qu'il apparaît et constitue le dossier de séance.",
+    "PFA-Dialyse relève en continu les paramètres de chaque générateur, signale un écart dès qu'il apparaît et constitue le dossier de séance.",
 };
 
 // Applique le thème avant le premier rendu : sans cela, une page sombre

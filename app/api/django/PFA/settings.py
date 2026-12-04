@@ -12,12 +12,24 @@ https://docs.djangoproject.com/en/4.2/ref/settings/
 
 import importlib.util
 import os
+import sys
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = BASE_DIR.parents[2]
+DJANGO_ENV = os.environ.get("DJANGO_ENV", "development").strip().lower()
+IS_PRODUCTION = DJANGO_ENV in ("prod", "production")
+_IS_PRODUCTION = IS_PRODUCTION
+
+# RÃ©pertoire partagÃ© des services IA (fournisseur Gemini/Ollama centralisÃ©,
+# cf. app/api/ai/ai_provider.py). AjoutÃ© au sys.path pour que Django, le
+# listener MQTT et le service FastAPI partagent la MÃŠME implÃ©mentation de
+# client IA (aucune duplication par application).
+AI_DIR = REPO_ROOT / "app" / "api" / "ai"
+if str(AI_DIR) not in sys.path:
+    sys.path.insert(0, str(AI_DIR))
 
 try:
     from dotenv import load_dotenv
@@ -26,50 +38,26 @@ try:
 except ImportError:
     pass
 
-# ── Profils d'exécution ────────────────────────────────────────────────────
-# `DJANGO_ENV` vaut "development" par défaut (comportement historique) ou
-# "production". En production :
-#   * le mode debug est désactivé sauf demande explicite — les pages
-#     d'erreur Django n'exposent plus la liste des URL ni la trace ;
-#   * une clé secrète de développement est refusée au démarrage ;
-#   * les hôtes autorisés doivent être fournis explicitement.
-DJANGO_ENV = os.environ.get("DJANGO_ENV", "development").strip().lower()
-IS_PRODUCTION = DJANGO_ENV == "production"
-
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get(
-    "DJANGO_SECRET_KEY",
-    "django-insecure-dev-only-change-me",
-)
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "django-insecure-dev-only-change-me")
+if _IS_PRODUCTION and (SECRET_KEY.startswith("django-insecure-") or len(SECRET_KEY) < 50):
+    raise ImproperlyConfigured("DJANGO_SECRET_KEY must be a strong production secret")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.environ.get("DJANGO_DEBUG", "False" if IS_PRODUCTION else "True").lower() in (
-    "1", "true", "yes",
-)
-
-if IS_PRODUCTION:
-    _SECRETS_DEVELOPPEMENT = {
-        "django-insecure-dev-only-change-me",
-        "dev-edge-key-change-me",
-        "change-me",
-        "changeme",
-    }
-    if SECRET_KEY in _SECRETS_DEVELOPPEMENT:
-        raise ImproperlyConfigured(
-            "DJANGO_ENV=production exige une DJANGO_SECRET_KEY propre : "
-            "la clé de développement par défaut est refusée."
-        )
+DEBUG = os.environ.get("DJANGO_DEBUG", ("False" if _IS_PRODUCTION else "True")).lower() in ("1", "true", "yes")
+if _IS_PRODUCTION and DEBUG:
+    raise ImproperlyConfigured("DJANGO_DEBUG must be false in production")
 
 # Shared secret for Raspberry Pi / edge clients (header X-Edge-Api-Key).
 EDGE_API_KEY = os.environ.get("EDGE_API_KEY", "dev-edge-key-change-me")
+if _IS_PRODUCTION and (
+    not EDGE_API_KEY
+    or EDGE_API_KEY.lower() in {"dev-edge-key-change-me", "change-me", "changeme", "secret"}
+):
+    raise ImproperlyConfigured("EDGE_API_KEY must be configured in production")
 
-if IS_PRODUCTION and EDGE_API_KEY in {
-    "dev-edge-key-change-me", "change-me", "changeme", "secret",
-}:
-    raise ImproperlyConfigured(
-        "DJANGO_ENV=production exige une EDGE_API_KEY propre : "
-        "la clé de développement par défaut est refusée."
-    )
+MAX_IMAGE_BYTES = int(os.environ.get("MAX_IMAGE_BYTES", str(5 * 1024 * 1024)))
+MAX_PAYLOAD_BYTES = int(os.environ.get("MAX_PAYLOAD_BYTES", str(256 * 1024)))
 
 # n8n automation webhook for critical-risk alerts (monitoring.alerte).
 N8N_CRITICAL_RISK_WEBHOOK_URL = os.environ.get(
@@ -77,13 +65,155 @@ N8N_CRITICAL_RISK_WEBHOOK_URL = os.environ.get(
     "http://localhost:5678/webhook/dialysis-critical-risk",
 )
 
-ALLOWED_HOSTS = [
+# ---------------------------------------------------------------------------
+# AI / OCR
+#
+# L'adresse du modÃ¨le local n'est plus figÃ©e dans le code : un dÃ©ploiement
+# Ollama local, un poste de dÃ©veloppement et un conteneur ne pointent pas sur
+# la mÃªme URL. La configuration reste lisible depuis l'environnement.
+# ---------------------------------------------------------------------------
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
+OLLAMA_CHAT_URL = os.environ.get("OLLAMA_CHAT_URL", "http://127.0.0.1:11434/api/chat")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
+OLLAMA_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "qwen2.5vl:3b")
+OLLAMA_TIMEOUT_SECONDS = float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "60"))
+
+# Service FastAPI d'analyse d'image (app/api/ai/qwen_api.py).
+AI_SERVICE_URL = os.environ.get("AI_SERVICE_URL", "http://127.0.0.1:8001/analyze/")
+AI_SERVICE_HEALTH_URL = os.environ.get("AI_SERVICE_HEALTH_URL", "http://127.0.0.1:8001/health")
+AI_SERVICE_TIMEOUT_SECONDS = float(os.environ.get("AI_SERVICE_TIMEOUT_SECONDS", "10"))
+
+# ---------------------------------------------------------------------------
+# Fournisseur IA principal : Gemini API (app/api/ai/ai_provider.py)
+#
+# La clÃ© n'est JAMAIS codÃ©e en dur : elle vient exclusivement de
+# l'environnement (.env, non versionnÃ©). Sans `GEMINI_API_KEY`, Gemini est
+# simplement dÃ©sactivÃ© et le repli local Ollama s'applique.
+#
+# ConfidentialitÃ© : activer Gemini revient Ã  transmettre des images d'Ã©cran
+# de gÃ©nÃ©rateur et des mesures (anonymes) Ã  un fournisseur externe. VÃ©rifier
+# le cadre autorisÃ© par l'Ã©tablissement avant de renseigner la clÃ©.
+# ---------------------------------------------------------------------------
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_API_BASE = os.environ.get(
+    "GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta"
+)
+GEMINI_TIMEOUT_SECONDS = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "30"))
+GEMINI_MAX_ATTEMPTS = int(os.environ.get("GEMINI_MAX_ATTEMPTS", "3"))
+# Chemin d'appel : SDK officiel `google-genai` (dÃ©faut) ou REST direct.
+GEMINI_USE_SDK = os.environ.get("GEMINI_USE_SDK", "1").lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+# DÃ©coupe explicite de l'envoi vers le fournisseur externe (true/false).
+GEMINI_ENABLED = os.environ.get("GEMINI_ENABLED", "").lower() in ("1", "true", "yes", "on") or (
+    bool(GEMINI_API_KEY)
+    and os.environ.get("GEMINI_ENABLED", "").lower() not in ("0", "false", "no", "off")
+)
+
+# ---------------------------------------------------------------------------
+# Validation des mesures (monitoring/validation.py)
+#
+# Les bornes ci-dessous sont des garde-fous LOGICIELS de plausibilitÃ©
+# (bornes physiques larges), pas des limites cliniques. Elles n'ont pas
+# vocation Ã  remplacer les seuils de sÃ©ance ni une validation mÃ©dicale.
+# Un dÃ©ploiement peut les surcharger par variable d'environnement, au format
+# JSON : {"qb": {"min": 0, "max": 600, "unit": "mL/min"}, ...}
+# ---------------------------------------------------------------------------
+DEFAULT_VALIDATION_RULES = {
+    "qb": {"min": 0, "max": 600, "unit": "mL/min"},
+    "pa": {"min": -400, "max": 300, "unit": "mmHg"},
+    "pv": {"min": -50, "max": 400, "unit": "mmHg"},
+    "ptm": {"min": -150, "max": 500, "unit": "mmHg"},
+    "uf_volume": {"min": 0, "max": 10000, "unit": "mL"},
+    "uf_rate": {"min": 0, "max": 3000, "unit": "mL/h"},
+    "heparin": {"min": 0, "max": 5000, "unit": "UI/h"},
+}
+
+
+def _validation_rules_from_env():
+    raw = os.environ.get("VALIDATION_RULES", "").strip()
+    if not raw:
+        return {}
+    import json
+
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        # Une configuration illisible ne doit pas faire tomber la validation :
+        # on garde les rÃ¨gles par dÃ©faut et le problÃ¨me est signalÃ© au journal.
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "VALIDATION_RULES ignorÃ©e : JSON invalide dans l'environnement."
+        )
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+VALIDATION_RULES = {
+    **DEFAULT_VALIDATION_RULES,
+    **_validation_rules_from_env(),
+}
+
+# DÃ©tection d'une inversion PA/PV (valeurs manifestement croisÃ©es).
+VALIDATION_DETECT_PA_PV_INVERSION = os.environ.get(
+    "VALIDATION_DETECT_PA_PV_INVERSION", "True"
+).lower() in ("1", "true", "yes")
+
+# ---------------------------------------------------------------------------
+# Moteur d'alertes (monitoring/alerte.py)
+# ---------------------------------------------------------------------------
+ALERT_COOLDOWN_MINUTES = int(os.environ.get("ALERT_COOLDOWN_MINUTES", "15"))
+
+# Un cooldown ne doit jamais masquer une dÃ©gradation : si l'Ã©cart au seuil
+# augmente d'au moins ce ratio, une nouvelle alerte est levÃ©e.
+ALERT_WORSENING_MARGIN = float(os.environ.get("ALERT_WORSENING_MARGIN", "0.20"))
+
+# ---------------------------------------------------------------------------
+# Supervision (monitoring/supervisor.py)
+# ---------------------------------------------------------------------------
+SUPERVISOR_MEASUREMENT_STALE_SECONDS = int(
+    os.environ.get("SUPERVISOR_MEASUREMENT_STALE_SECONDS", "300")
+)
+SUPERVISOR_PROBE_TIMEOUT_SECONDS = float(
+    os.environ.get("SUPERVISOR_PROBE_TIMEOUT_SECONDS", "2")
+)
+SUPERVISOR_MQTT_HOST = os.environ.get("MQTT_BROKER", "localhost")
+SUPERVISOR_MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+SUPERVISOR_OFFLINE_BUFFER_PATH = os.environ.get(
+    "SUPERVISOR_OFFLINE_BUFFER_PATH", str(REPO_ROOT / "offline_buffer.db")
+)
+
+# ---------------------------------------------------------------------------
+# Assistant opÃ©rationnel (monitoring/assistant.py)
+#
+# Par dÃ©faut l'assistant est dÃ©terministe : il interroge la base via une liste
+# blanche d'outils et n'invente rien. La reformulation par modÃ¨le local est
+# facultative et dÃ©sactivÃ©e par dÃ©faut.
+# ---------------------------------------------------------------------------
+ASSISTANT_USE_LLM = os.environ.get("ASSISTANT_USE_LLM", "False").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+ASSISTANT_MAX_QUESTION_LENGTH = int(
+    os.environ.get("ASSISTANT_MAX_QUESTION_LENGTH", "500")
+)
+
+_allowed_hosts = [
     host.strip()
     for host in os.environ.get(
         "DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost"
     ).split(",")
     if host.strip()
 ]
+if IS_PRODUCTION and not _allowed_hosts:
+    raise ImproperlyConfigured("DJANGO_ALLOWED_HOSTS doit être défini en production.")
+ALLOWED_HOSTS = _allowed_hosts
 
 # Django does not accept port wildcards (e.g. "http://localhost:*").
 CSRF_TRUSTED_ORIGINS = [
@@ -171,20 +301,12 @@ WSGI_APPLICATION = 'PFA.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        # `DJANGO_DB_PATH` permet de pointer une base isolée (tests
-        # d'intégration, environnement de recette) sans toucher la base du
-        # dépôt. Sans cette variable, le comportement est inchangé.
         'NAME': os.environ.get("DJANGO_DB_PATH", str(REPO_ROOT / 'db.sqlite3')),
-        # Délai d'attente sur base verrouillée. SQLite n'accepte qu'un
-        # écrivain à la fois : plusieurs processus (API, listener MQTT) qui
-        # écrivent en même fois seSerialize. 5 s suffisent en local ; une
-        # base isolée partagée par plusieurs services demande davantage.
         'OPTIONS': {
             'timeout': float(os.environ.get("DJANGO_DB_TIMEOUT", "5")),
         },
     },
 }
-
 if importlib.util.find_spec('djongo') is not None:
     DATABASES['mongodb'] = {
         'ENGINE': 'djongo',
@@ -224,12 +346,12 @@ AUTH_PASSWORD_VALIDATORS = [
 # Internationalization
 # https://docs.djangoproject.com/en/4.2/topics/i18n/
 
-# L'interface est entièrement en français : sans cela, Django formatait les
-# dates en anglais (« Oct. 4, 2026, 8 a.m. ») au milieu de libellés français.
+# L'interface est entiÃ¨rement en franÃ§ais : sans cela, Django formatait les
+# dates en anglais (Â« Oct. 4, 2026, 8 a.m. Â») au milieu de libellÃ©s franÃ§ais.
 LANGUAGE_CODE = 'fr-fr'
 
-# Les horaires affichés aux soignants doivent être locaux ; configurable
-# pour ne pas décaler les données existantes sans décision explicite.
+# Les horaires affichÃ©s aux soignants doivent Ãªtre locaux ; configurable
+# pour ne pas dÃ©caler les donnÃ©es existantes sans dÃ©cision explicite.
 TIME_ZONE = os.environ.get("DJANGO_TIME_ZONE", "UTC")
 
 USE_I18N = True
@@ -258,9 +380,6 @@ MESSAGE_TAGS = {
     messages.ERROR: 'error',
 }
 MEDIA_URL = "/media/"
-# `DJANGO_MEDIA_ROOT` permet d'écrire les images (captures de générateur)
-# dans un répertoire isolé — tests d'intégration, environnement de recette —
-# sans toucher au dépôt. Sans cette variable, le comportement est inchangé.
 MEDIA_ROOT = os.environ.get("DJANGO_MEDIA_ROOT", str(REPO_ROOT / "media"))
 
 EMAIL_BACKEND = os.environ.get(
@@ -283,7 +402,7 @@ DEFAULT_FROM_EMAIL = os.environ.get(
 
 
 # ---------------------------------------------------------------------------
-# CORS — local Flutter Web (Dio + credentialed XHR) development settings.
+# CORS â€” local Flutter Web (Dio + credentialed XHR) development settings.
 # ---------------------------------------------------------------------------
 from corsheaders.defaults import default_headers, default_methods
 
@@ -301,11 +420,11 @@ CORS_ALLOW_METHODS = list(default_methods)
 
 # Cookies de session.
 #
-# SameSite=None impose Secure, et un cookie Secure n'est pas conservé sur une
+# SameSite=None impose Secure, et un cookie Secure n'est pas conservÃ© sur une
 # origine http. Chrome fait une exception pour localhost, mais pas pour une IP
-# de réseau local : servie ainsi, l'application perdait la session sans message.
+# de rÃ©seau local : servie ainsi, l'application perdait la session sans message.
 # Le client Flutter Web, lui, est cross-origin et a besoin de None+Secure.
-# D'où le réglage par variable d'environnement, avec un défaut sûr en dev.
+# D'oÃ¹ le rÃ©glage par variable d'environnement, avec un dÃ©faut sÃ»r en dev.
 CROSS_SITE_COOKIES = os.environ.get(
     "DJANGO_CROSS_SITE_COOKIES", "False"
 ).lower() in ("1", "true", "yes")
@@ -317,10 +436,6 @@ CSRF_COOKIE_SECURE = CROSS_SITE_COOKIES or not DEBUG
 SESSION_COOKIE_HTTPONLY = True
 CSRF_COOKIE_HTTPONLY = False
 
-
-# ── Durcissement du profil production ─────────────────────────────────────
-# En développement, rien de tout cela n'est activé : le poste de travail
-# doit rester utilisable en HTTP sur localhost.
 if IS_PRODUCTION:
     SECURE_SSL_REDIRECT = os.environ.get("DJANGO_SSL_REDIRECT", "True").lower() in (
         "1", "true", "yes",
@@ -332,7 +447,6 @@ if IS_PRODUCTION:
     SECURE_CONTENT_TYPE_NOSNIFF = True
     SECURE_REFERRER_POLICY = "same-origin"
     X_FRAME_OPTIONS = "DENY"
-    # Un backend d'erreur JSON pour l'API, sans trace technique.
     LOGGING = {
         "version": 1,
         "disable_existing_loggers": False,
@@ -342,5 +456,8 @@ if IS_PRODUCTION:
         "handlers": {
             "console": {"class": "logging.StreamHandler", "formatter": "simple"},
         },
-        "root": {"handlers": ["console"], "level": os.environ.get("DJANGO_LOG_LEVEL", "INFO")},
+        "root": {
+            "handlers": ["console"],
+            "level": os.environ.get("DJANGO_LOG_LEVEL", "INFO"),
+        },
     }

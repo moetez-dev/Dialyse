@@ -1,7 +1,14 @@
 # Extra deps for the companion services that ship alongside Django:
 #   mqtt_listener.py  -> paho-mqtt
 #   qwen_api.py       -> fastapi + uvicorn
+#   ai_provider.py    -> google-genai (SDK officiel Gemini, fournisseur OCR)
 paho-mqtt==2.1.0
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 python-multipart==0.0.20
+
+# SDK officiel Google Gen AI (Gemini). Exige Python >= 3.10 (image : 3.11).
+# Utilisé par app/api/ai/ai_provider.py comme chemin principal ; l'appel REST
+# direct reste disponible en repli interne. Le SDK est importé de façon
+# paresseuse : son absence ne doit jamais empêcher le service de démarrer.
+google-genai==2.31.0

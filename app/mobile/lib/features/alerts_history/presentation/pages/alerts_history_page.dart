@@ -42,9 +42,9 @@ class AlertsHistoryPage extends ConsumerWidget {
           ),
           data: (alerts) => _AlertsBody(
             alerts: alerts,
-            onAct: (id, {required bool resolve}) async {
+            onAct: (id, {required bool resolve, bool start = false}) async {
               try {
-                await notifier.actOnAlert(id, resolve: resolve);
+                await notifier.actOnAlert(id, resolve: resolve, start: start);
               } catch (e) {
                 if (!context.mounted) return;
                 final msg = e is ApiException
@@ -61,10 +61,13 @@ class AlertsHistoryPage extends ConsumerWidget {
     );
   }
 }
-
 class _AlertsBody extends StatelessWidget {
   final List<AlertHistoryEntity> alerts;
-  final Future<void> Function(String id, {required bool resolve}) onAct;
+  final Future<void> Function(
+    String id, {
+    required bool resolve,
+    bool start,
+  }) onAct;
 
   const _AlertsBody({required this.alerts, required this.onAct});
 
@@ -96,14 +99,26 @@ class _AlertsBody extends StatelessWidget {
   }
 }
 
-class _AlertCard extends StatelessWidget {
+class _AlertCard extends StatefulWidget {
   final AlertHistoryEntity alert;
-  final Future<void> Function(String id, {required bool resolve}) onAct;
+  final Future<void> Function(
+    String id, {
+    required bool resolve,
+    bool start,
+  }) onAct;
 
   const _AlertCard({required this.alert, required this.onAct});
 
   @override
+  State<_AlertCard> createState() => _AlertCardState();
+}
+
+class _AlertCardState extends State<_AlertCard> {
+  bool _showExplanation = false;
+
+  @override
   Widget build(BuildContext context) {
+    final alert = widget.alert;
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -156,26 +171,175 @@ class _AlertCard extends StatelessWidget {
               height: 1.4,
             ),
           ),
+          if (alert.hasExplanation) ...[
+            const SizedBox(height: 10),
+            _explanationSection(alert),
+          ],
           if (alert.isMonitoringAlert &&
-              (alert.status == 'NEW' || alert.status == 'ACK')) ...[
+              (alert.status == 'NEW' ||
+                  alert.status == 'ACK' ||
+                  alert.status == 'IN_PROGRESS')) ...[
             const SizedBox(height: 12),
             Align(
               alignment: Alignment.centerRight,
-              child: alert.status == 'NEW'
-                  ? _actionButton(
-                      label: 'Acquitter',
-                      backgroundColor: const Color(0xFFF59E0B),
-                      onPressed: () => onAct(alert.id, resolve: false),
-                    )
-                  : _actionButton(
-                      label: 'Résoudre',
-                      backgroundColor: const Color(0xFF16A34A),
-                      onPressed: () => onAct(alert.id, resolve: true),
-                    ),
+              child: _alertActions(alert),
             ),
           ],
         ],
       ),
+    );
+  }
+
+  /// Explication de l'alerte (`ai_guidance`), repliée par défaut.
+  ///
+  /// Il s'agit d'une règle interne déterministe renvoyée par l'API — jamais
+  /// d'une décision clinique générée par un modèle. L'encart le rappelle.
+  Widget _explanationSection(AlertHistoryEntity alert) {
+    final guidance = alert.guidance;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          onTap: () => setState(() => _showExplanation = !_showExplanation),
+          borderRadius: BorderRadius.circular(6),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.info_outline,
+                  size: 16,
+                  color: Color(0xFF2563EB),
+                ),
+                const SizedBox(width: 6),
+                const Text(
+                  'Explication',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF2563EB),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(
+                  _showExplanation
+                      ? Icons.expand_less
+                      : Icons.expand_more,
+                  size: 18,
+                  color: const Color(0xFF2563EB),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (_showExplanation) ...[
+          const SizedBox(height: 6),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF8FAFC),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (guidance.cause.trim().isNotEmpty) ...[
+                  Text(
+                    guidance.cause,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: Color(0xFF374151),
+                      height: 1.4,
+                    ),
+                  ),
+                  if (guidance.recommendations.isNotEmpty)
+                    const SizedBox(height: 8),
+                ],
+                for (final rec in guidance.recommendations) ...[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        '• ',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: Color(0xFF374151),
+                        ),
+                      ),
+                      Expanded(
+                        child: Text(
+                          rec,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: Color(0xFF374151),
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                ],
+                if (guidance.source.trim().isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    guidance.source,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontStyle: FontStyle.italic,
+                      color: Color(0xFF6B7280),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// Actions disponibles selon l'etat courant de l'alerte.
+  ///
+  /// NEW      -> Acquitter
+  /// ACK      -> Prendre en charge, Resoudre
+  /// IN_PROGRESS -> Resoudre
+  Widget _alertActions(AlertHistoryEntity alert) {
+    final buttons = <Widget>[];
+
+    if (alert.status == 'NEW') {
+      buttons.add(
+        _actionButton(
+          label: 'Acquitter',
+          backgroundColor: const Color(0xFFF59E0B),
+          onPressed: () => widget.onAct(alert.id, resolve: false),
+        ),
+      );
+    } else if (alert.status == 'ACK') {
+      buttons.add(
+        _actionButton(
+          label: 'Prendre en charge',
+          backgroundColor: const Color(0xFF2563EB),
+          onPressed: () => widget.onAct(alert.id, resolve: false, start: true),
+        ),
+      );
+    }
+
+    buttons.add(
+      _actionButton(
+        label: 'Résoudre',
+        backgroundColor: const Color(0xFF16A34A),
+        onPressed: () => widget.onAct(alert.id, resolve: true),
+      ),
+    );
+
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      alignment: WrapAlignment.end,
+      children: buttons,
     );
   }
 
@@ -289,6 +453,11 @@ class _StatusBadge extends StatelessWidget {
     final (String label, Color bg, Color fg) = switch (status) {
       'NEW' => ('Nouvelle', const Color(0xFFFFEDD5), const Color(0xFFC2410C)),
       'ACK' => ('Acquittée', const Color(0xFFDBEAFE), const Color(0xFF1D4ED8)),
+      'IN_PROGRESS' => (
+        'En cours',
+        const Color(0xFFE0E7FF),
+        const Color(0xFF3730A3),
+      ),
       'RESOLVED' => (
         'Résolue',
         const Color(0xFFD1FAE5),

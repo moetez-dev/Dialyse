@@ -1,0 +1,42 @@
+# ---------------------------------------------------------------------------
+# Exemple de configuration Mosquitto POUR LA PRODUCTION (modele, non actif).
+#
+# Ce fichier n'est PAS monte par defaut : `docker-compose.yml` utilise
+# `docker/mosquitto.conf`, adapte au developpement local (acces anonyme).
+#
+# Pour l'activer en production :
+#   1. generer un fichier de mots de passe (jamais versionne) :
+#        mosquitto_passwd -c /mosquitto/config/passwd dialyse_edge
+#   2. configurer les variables d'environnement du listener MQTT cote
+#      application (MQTT_USERNAME / MQTT_PASSWORD) sur le meme compte ;
+#   3. monter ce fichier a la place de mosquitto.conf, et retirer la
+#      publication du port 1883 sur l'hote si les clients sont internes.
+#
+# Aucun secret ne doit etre ecrit ici : `password_file` et les certificats
+# pointent vers des fichiers montes (secrets Docker / volumes chiffres).
+# ---------------------------------------------------------------------------
+
+# Ecoute interne : aucun acces anonyme.
+listener 1883
+allow_anonymous false
+password_file /mosquitto/config/passwd
+
+# Ecoute securisee (TLS) : recommande pour les clients edge distants.
+# Renseigner les chemins vers les certificats de l'etablissement.
+# listener 8883
+# allow_anonymous false
+# password_file /mosquitto/config/passwd
+# cafile   /mosquitto/config/certs/ca.crt
+# certfile /mosquitto/config/certs/server.crt
+# keyfile  /mosquitto/config/certs/server.key
+# require_certificate false
+
+# Websocket navigateur (Flutter Web) : a proteger de la meme facon en prod.
+listener 9001
+protocol websockets
+allow_anonymous false
+password_file /mosquitto/config/passwd
+
+persistence true
+persistence_location /mosquitto/data/
+log_dest stdout

@@ -36,6 +36,9 @@ services:
       DJANGO_CSRF_TRUSTED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000"
       MQTT_BROKER: mqtt
       AI_SERVICE_URL: http://ai:8001/analyze/
+      # Contrôle de disponibilité du service IA (supervision) : sans cette
+      # variable, Django chercherait le service sur sa propre boucle locale.
+      AI_SERVICE_HEALTH_URL: http://ai:8001/health
     env_file:
       - .env
     ports:
@@ -59,8 +62,19 @@ services:
     command: python -m uvicorn qwen_api:app --host 0.0.0.0 --port 8001
     environment:
       OLLAMA_URL: http://host.docker.internal:11434/api/generate
+      # Le conteneur doit interroger le serveur Ollama de l'HÔTE : sans cette
+      # URL explicite, /health et la détection du modèle vision tombent sur
+      # 127.0.0.1 (le conteneur lui-même) et rapportent « injoignable ».
+      OLLAMA_TAGS_URL: http://host.docker.internal:11434/api/tags
+    # Gemini (fournisseur OCR principal) : la clé vit dans .env (ignoré par
+    # Git), également chargé par le service `api` pour les agents Django
+    # (explication d'alerte, analyse, résumé de séance). Le listener, le
+    # frontend et le mobile ne reçoivent JAMAIS GEMINI_API_KEY. .env.ai peut
+    # surcharger GEMINI_* pour ce seul service. Modèle configurable via
+    # GEMINI_MODEL (défaut : gemini-3.8-flash).
     env_file:
       - .env
+      - .env.ai
     ports:
       - "8001:8001"
     volumes:
@@ -109,6 +123,7 @@ services:
       MQTT_BROKER: mqtt
       MQTT_PORT: "1883"
       AI_SERVICE_URL: http://ai:8001/analyze/
+      AI_SERVICE_TIMEOUT_SECONDS: "75"
       N8N_CRITICAL_RISK_WEBHOOK_URL: http://host.docker.internal:5678/webhook/dialysis-critical-risk
     env_file:
       - .env

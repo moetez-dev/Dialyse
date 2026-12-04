@@ -6,12 +6,15 @@ Service de génération automatique du résumé de séance et du rapport de séa
 
 import json
 import logging
-import requests
+from django.conf import settings
 from django.template.loader import render_to_string
 from django.utils import timezone
 from seances.models import Seance, RapportSeance
 from monitoring.models import LiveMeasurement
+from monitoring.ai_service import AI_DISCLAIMER
 from monitoring.provenance import est_alerte_clinique, provenance_alerte
+
+import ai_provider
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +53,15 @@ def generate_session_summary_and_report(seance_id):
         "heparin": calc_stats("Heparine"),
     }
 
-    # Prompt LLM pour le résumé de séance
+    # Prompt LLM pour le résumé de séance.
+    #
+    # Confidentialité : ce prompt part vers un fournisseur IA (Gemini API,
+    # potentiellement externe). AUCUNE identité patient n'y figure : la
+    # séance est référencée par son identifiant technique et seules des
+    # mesures agrégées sont transmises.
     prompt = f"""
 Vous êtes un assistant IA médical spécialisé en hémodialyse.
-Analyse les données de la séance du patient {seance.patient.first_name} {seance.patient.last_name}:
+Analyse les données agrégées de la séance {seance.id} (aucune identité patient) :
 - Durée: {seance.duration}h
 - Mesures enregistrées: {readings_count}
 - Alertes: {nb_alertes} (dont {nb_critiques} critiques)
@@ -69,26 +77,26 @@ Retournez UNIQUEMENT un JSON valide avec ce format exact:
 """
 
     summary_ai = None
-    summary_source = "repli_automatique"
-    try:
-        res = requests.post(
-            "http://127.0.0.1:11434/api/generate",
-            json={"model": "qwen2.5:3b", "prompt": prompt, "stream": False, "format": "json"},
-            timeout=10
-        )
-        if res.status_code == 200:
-            resp_data = res.json().get("response", "")
-            summary_ai = json.loads(resp_data)
-            summary_source = "modele_ia"
-    except Exception as e:
+    summary_provider = None
+    result = ai_provider.generate_json(
+        prompt,
+        schema=ai_provider.SESSION_SUMMARY_SCHEMA,
+        temperature=0.0,
+        ollama_url=getattr(settings, "OLLAMA_CHAT_URL", None),
+        ollama_model=getattr(settings, "OLLAMA_MODEL", None),
+        ollama_timeout=float(getattr(settings, "OLLAMA_TIMEOUT_SECONDS", 60)),
+    )
+    if result.ok and isinstance(result.data, dict):
+        summary_ai = result.data
+        summary_provider = result.provider
+    else:
         logger.warning(
-            "Ollama indisponible pour le résumé de séance (%s) : "
-            "repli sur le résumé automatique", type(e).__name__
+            "Résumé IA indisponible (%s) : repli déterministe.",
+            result.error_code or result.error,
         )
 
     # Fallback si l'IA n'a pas répondu
     if not summary_ai or not isinstance(summary_ai, dict) or "resume_court" not in summary_ai:
-        summary_source = "repli_automatique"
         qualite_default = "difficile" if nb_critiques > 0 else "normale"
         attention_points = [a.message for a in alerts[:5]]
         if not attention_points:
@@ -101,6 +109,14 @@ Retournez UNIQUEMENT un JSON valide avec ce format exact:
             "resume_complet": f"La séance s'est déroulée avec un débit sanguin moyen de {stats['qb']['avg'] or 0} mL/min, une pression artérielle moyenne de {stats['pa']['avg'] or 0} mmHg et une PTM moyenne de {stats['ptm']['avg'] or 0} mmHg. {nb_alertes} évènement(s) ont été notés.",
         }
 
+    summary_source = "modele_ia" if summary_provider else "repli_automatique"
+    if isinstance(summary_ai, dict):
+        # Traçabilité : le lecteur du rapport doit savoir si la synthèse
+        # vient d'un modèle ou du repli déterministe.
+        summary_ai["ai_generated"] = summary_provider is not None
+        summary_ai["provider"] = summary_provider
+        summary_ai["disclaimer"] = AI_DISCLAIMER
+
     qualite_final = str(summary_ai.get("qualite_seance", "normale")).lower()
     if qualite_final not in ["normale", "difficile"]:
         qualite_final = "difficile" if nb_critiques > 0 else "normale"
@@ -109,8 +125,6 @@ Retournez UNIQUEMENT un JSON valide avec ce format exact:
     pre = getattr(seance, "pre_measurements", None)
     post = getattr(seance, "post_measurements", None)
 
-    # Perte de poids : différence entre les deux poids réellement saisis.
-    # Aucune valeur n'est déduite quand une des deux mesures manque.
     poids_perdu = None
     if pre is not None and post is not None:
         poids_avant = getattr(pre, "weight", None)
@@ -133,14 +147,14 @@ Retournez UNIQUEMENT un JSON valide avec ce format exact:
 
     alerts_list = []
     for a in alerts:
-        prov_source, prov_simule = provenance_alerte(a)
+        source, simulated = provenance_alerte(a)
         alerts_list.append({
             "message": a.message,
             "danger_level": a.danger_level,
             "timestamp": a.timestamp.strftime("%H:%M") if a.timestamp else "",
-            "source": prov_source,
-            "is_simulated": prov_simule,
-            "is_clinical": est_alerte_clinique(prov_source, prov_simule),
+            "source": source,
+            "is_simulated": simulated,
+            "is_clinical": est_alerte_clinique(source, simulated),
         })
 
     context = {
@@ -182,4 +196,5 @@ Retournez UNIQUEMENT un JSON valide avec ce format exact:
         "poids_perdu": poids_perdu,
         "rapport_id": str(rapport.id),
         "filename": filename,
+        "summary_provider": summary_provider,
     }

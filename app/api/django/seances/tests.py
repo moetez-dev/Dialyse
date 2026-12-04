@@ -197,3 +197,26 @@ class SearchSessionsTests(SeanceTestMixin, TestCase):
         )
         self.assertNotEqual(response.status_code, 200)
         self.assertIn(response.status_code, (302, 403))
+
+    def test_search_sessions_ignores_planned_sessions_when_filtering_active(self):
+        self.seance.status = "en cours"
+        self.seance.save(update_fields=["status"])
+        Seance.objects.create(
+            patient=self.patient,
+            machine=self.machine,
+            status="planifiée",
+            session_date=timezone.localdate(),
+            start_hour="10:00:00",
+            duration=4,
+        )
+
+        response = self.client.get(
+            reverse("seances:search_sessions"),
+            {"status": "en cours"},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = json.loads(response.content)
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["sessions"][0]["id"], str(self.seance.id))

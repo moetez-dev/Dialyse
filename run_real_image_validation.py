@@ -39,16 +39,45 @@ from seances.services import generate_session_summary_and_report
 from qwen_api import sanitize_extracted_dict
 
 
+# Dossiers dans lesquels chercher les ecrans de generateur. Les noms
+# historiques (ecran_machine.jpeg, frame.jpg, test_camera.jpg) n'existent
+# pas dans le depot ; les ecrans reels sont ranges dans data/.
+IMAGE_DIRS = [
+    REPO_ROOT,
+    os.path.join(REPO_ROOT, "data"),
+    os.path.join(REPO_ROOT, "data", "evaluation", "synthetic"),
+    os.path.join(REPO_ROOT, "media", "machine_images"),
+]
+
+
+def discover_images():
+    """Liste les images d'ecran disponibles, dans un ordre stable."""
+    found = []
+    for directory in IMAGE_DIRS:
+        if not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            if not name.lower().endswith((".jpg", ".jpeg", ".png")):
+                continue
+            path = os.path.join(directory, name)
+            if path not in found:
+                found.append(path)
+    return found
+
+
 def test_1_and_2_qwen_real_image():
     print("=" * 60)
     print("  TEST 1 & 2 : ANALYSE D'UNE VRAIE IMAGE JPEG AVEC QWEN_API")
     print("=" * 60)
 
-    image_path = "ecran_machine.jpeg"
-    if not os.path.exists(image_path):
-        image_path = "frame.jpg"
+    images = discover_images()
+    if not images:
+        raise SystemExit(
+            "Aucune image d'ecran trouvee. Cherchees dans : "
+            + ", ".join(IMAGE_DIRS)
+        )
 
-    assert os.path.exists(image_path), f"Fichier {image_path} introuvable"
+    image_path = images[0]
 
     print(f"\n[AI TEST]\nImage: {image_path}\nModel: qwen2.5vl:3b")
 
@@ -108,22 +137,19 @@ def test_3_4_6_7_mqtt_real_image_loop():
     Alert.objects.filter(seance=seance).delete()
     LiveMeasurement.objects.filter(seance=seance).delete()
 
-    test_images = ["ecran_machine.jpeg", "frame.jpg", "test_camera.jpg"]
-    
+    test_images = discover_images()
+
     from mqtt_listener import process_and_save_image
 
-    for idx, img_name in enumerate(test_images, 1):
-        if not os.path.exists(img_name):
-            continue
-
-        print(f"\n--- [BOUCLE CONTINU - IMAGE {idx}/3: {img_name}] ---")
-        with open(img_name, "rb") as f:
+    for idx, img_path in enumerate(test_images, 1):
+        print(f"\n--- [BOUCLE CONTINU - IMAGE {idx}/{len(test_images)}: {img_path}] ---")
+        with open(img_path, "rb") as f:
             bytes_data = f.read()
 
         success = process_and_save_image("M001", bytes_data)
-        assert success is True, f"Traitement de l'image {img_name} a échoué"
-        
-        # Vérification persistance DB
+        assert success is True, f"Traitement de l'image {img_path} a echoue"
+
+        # Verifification persistance DB
         last_m = LiveMeasurement.objects.filter(seance=seance).order_by("-timestamp").first()
         assert last_m is not None
         assert last_m.image is not None and len(str(last_m.image)) > 0

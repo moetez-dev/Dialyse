@@ -5,16 +5,16 @@ import json
 import math
 from datetime import date, datetime, timedelta
 
+from django.conf import settings
 from django.views.decorators.csrf import csrf_exempt
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import JsonResponse
 from django.utils import timezone
-from monitoring.ai_service import analyze_measurement, build_alert_guidance
+from monitoring.ai_service import analyze_measurement, build_alert_guidance, explain_alert
 from monitoring.provenance import (
+    SOURCE_HTTP_PUSH,
     est_alerte_clinique,
-    has_usable_values,
-    is_simulated,
     normalise_source_declaree,
     provenance_alerte,
 )
@@ -275,6 +275,8 @@ def api_profile(request):
         return _json_ok(_user_profile_dict(user))
 
     if request.method in ("PUT", "PATCH", "POST"):
+        if len(request.body or b"") > getattr(settings, "MAX_PAYLOAD_BYTES", 256 * 1024):
+            return _json_err("Payload too large", status=413)
         try:
             body = json.loads(request.body.decode("utf-8") or "{}")
         except json.JSONDecodeError:
@@ -489,6 +491,8 @@ def api_patients(request):
         return _json_ok(data, count=len(data))
 
     if request.method == "POST":
+        if len(request.body or b"") > getattr(settings, "MAX_PAYLOAD_BYTES", 256 * 1024):
+            return _json_err("Payload too large", status=413)
         try:
             body = json.loads(request.body.decode("utf-8") or "{}")
         except json.JSONDecodeError:
@@ -1155,7 +1159,7 @@ def api_alerts(request):
     date_filter = request.GET.get("date", "").strip()
     if level_filter in ("LOW", "MEDIUM", "HIGH"):
         seance_alerts = seance_alerts.filter(danger_level=level_filter)
-    if status_filter in ("NEW", "ACK", "RESOLVED"):
+    if status_filter in ("NEW", "ACK", "IN_PROGRESS", "RESOLVED"):
         seance_alerts = seance_alerts.filter(status=status_filter)
     if session_id:
         seance_alerts = seance_alerts.filter(seance__id=session_id)
@@ -1166,27 +1170,9 @@ def api_alerts(request):
             return _json_err("Invalid date format — use YYYY-MM-DD")
     data = []
     for a in seance_alerts[:150]:
-        prov_source, prov_simule = provenance_alerte(a)
-        data.append({
-            "id": a.id,
-            "source": "seances.Alert",
-            "provenance_source": prov_source,
-            "is_simulated": prov_simule,
-            "is_clinical": est_alerte_clinique(prov_source, prov_simule),
-            "session_id": str(a.seance.id),
-            "patient": str(a.seance.patient) if a.seance.patient else None,
-            "machine": a.seance.machine.machine_id if a.seance.machine else None,
-            "alert_type": a.alert_type,
-            "message": a.message,
-            "danger_level": a.danger_level,
-            "severity": a.danger_level,
-            "recommended_action": a.recommended_action,
-            "status": a.status,
-            "timestamp": a.timestamp.isoformat() if a.timestamp else None,
-            "created_at": a.timestamp.isoformat() if a.timestamp else None,
-        })
+        data.append(_seance_alert_dict(a))
     m_alerts = Alerte.objects.select_related("reading__seance__patient", "reading__seance__machine").order_by("-timestamp")
-    if status_filter in ("NEW", "ACK", "RESOLVED"):
+    if status_filter in ("NEW", "ACK", "IN_PROGRESS", "RESOLVED"):
         m_alerts = m_alerts.filter(status=status_filter)
     if session_id:
         m_alerts = m_alerts.filter(reading__seance__id=session_id)
@@ -1196,98 +1182,385 @@ def api_alerts(request):
         except ValueError:
             pass
     for ma in m_alerts[:100]:
-        seance = ma.reading.seance if ma.reading else None
-        sev = ma.niveau.upper()
-        if sev == "RED":
-            sev = "HIGH"
-        elif sev == "YELLOW":
-            sev = "MEDIUM"
-        prov_source, prov_simule = provenance_alerte(ma)
-        data.append({
-            "id": str(ma.id),
-            "source": "monitoring.Alerte",
-            "provenance_source": prov_source,
-            "is_simulated": prov_simule,
-            "is_clinical": est_alerte_clinique(prov_source, prov_simule),
-            "session_id": str(seance.id) if seance else None,
-            "patient": str(seance.patient) if seance and seance.patient else None,
-            "machine": seance.machine.machine_id if seance and seance.machine else None,
-            "alert_type": "Measurement Threshold",
-            "message": ma.message,
-            "danger_level": sev,
-            "severity": sev,
-            "recommended_action": "Check patient status and machine parameters",
-            "status": ma.status,
-            "timestamp": ma.timestamp.isoformat() if ma.timestamp else None,
-            "created_at": ma.timestamp.isoformat() if ma.timestamp else None,
-        })
+        data.append(_measurement_alert_dict(ma))
     return _json_ok(data, count=len(data))
 
 @csrf_exempt
 @api_login_required
 def api_alert_ack(request, alert_id):
+    """Acquitte une alerte et trace qui l'a fait, quand et pourquoi."""
     if request.method != "POST":
         return _json_err("POST required", status=405)
-    try:
-        with transaction.atomic():
-            m_alert = Alerte.objects.select_related("source_alert").get(id=alert_id)
-            if m_alert.status == "RESOLVED":
-                return _json_err("Alert is already resolved", status=409)
-            m_alert.status = "ACK"
-            m_alert.save(update_fields=["status"])
-            if m_alert.source_alert_id:
-                m_alert.source_alert.status = "ACK"
-                m_alert.source_alert.save(update_fields=["status"])
-                Alerte.objects.filter(source_alert_id=m_alert.source_alert_id).exclude(
-                    status="RESOLVED"
-                ).update(status="ACK")
-        return _json_ok(message="Alert acknowledged")
-    except (Alerte.DoesNotExist, ValidationError):
-        try:
-            with transaction.atomic():
-                alert_int_id = int(alert_id)
-                s_alert = SeanceAlert.objects.get(id=alert_int_id)
-                if s_alert.status == "RESOLVED":
-                    return _json_err("Alert is already resolved", status=409)
-                s_alert.status = "ACK"
-                s_alert.save(update_fields=["status"])
-                Alerte.objects.filter(source_alert=s_alert).exclude(status="RESOLVED").update(status="ACK")
-            return _json_ok(message="Alert acknowledged")
-        except (ValueError, SeanceAlert.DoesNotExist):
-            return _json_err("Alert not found", status=404)
+    return _apply_alert_action(request, alert_id, "ack")
+
+
+@csrf_exempt
+@api_login_required
+def api_alert_start(request, alert_id):
+    """Passe une alerte en cours de traitement (prise en charge)."""
+    if request.method != "POST":
+        return _json_err("POST required", status=405)
+    return _apply_alert_action(request, alert_id, "start")
+
 
 @csrf_exempt
 @api_login_required
 def api_alert_resolve(request, alert_id):
+    """Resout une alerte et trace qui l'a fait, quand et pourquoi."""
     if request.method != "POST":
         return _json_err("POST required", status=405)
+    return _apply_alert_action(request, alert_id, "resolve")
+
+
+@csrf_exempt
+@api_login_required
+def api_alert_detail(request, alert_id):
+    """Detail d'une alerte : valeurs declenchantes, regle appliquee, piste d'audit."""
+    if request.method != "GET":
+        return _json_err("GET required", status=405)
+    try:
+        alert = Alerte.objects.select_related(
+            "reading__seance__patient", "reading__seance__machine", "source_alert"
+        ).get(id=alert_id)
+    except (Alerte.DoesNotExist, ValidationError, ValueError):
+        try:
+            seance_alert = SeanceAlert.objects.select_related(
+                "seance__patient", "seance__machine"
+            ).get(id=int(alert_id))
+        except (SeanceAlert.DoesNotExist, ValueError, TypeError):
+            return _json_err("Alert not found", status=404)
+        return _json_ok(_seance_alert_dict(seance_alert))
+    payload = _measurement_alert_dict(alert)
+    if alert.source_alert_id:
+        payload["source_alert"] = _seance_alert_dict(alert.source_alert)
+    return _json_ok(payload)
+
+
+@api_login_required
+def api_alert_explain(request, alert_id):
+    """Explication en langage simple d'une alerte (agent IA, à la demande).
+
+    Appelée uniquement si le soignant le demande : le tableau de bord ne
+    déclenche jamais d'appel au fournisseur IA de lui-même. Le modèle ne
+    décide de rien — il reformule des faits déjà calculés par le moteur
+    déterministe de `monitoring/alerte.py`. En cas d'échec de tous les
+    fournisseurs, la réponse déterministe (`ai_guidance`) reste disponible.
+    """
+    if request.method != "GET":
+        return _json_err("GET required", status=405)
+
+    from seances.models import Alert as SeanceAlertModel
+
+    parameter = None
+    severity = None
+    measured_value = None
+    unit = None
+    threshold = None
+    threshold_type = None
+    facts = ""
+
+    try:
+        alert = Alerte.objects.select_related(
+            "reading__seance__patient", "reading__seance__machine", "source_alert"
+        ).get(id=alert_id)
+    except (Alerte.DoesNotExist, ValidationError, ValueError):
+        alert = None
+
+    if alert is not None:
+        parameter = alert.parameter
+        severity = alert.niveau
+        measured_value = _finite_measurement(alert.measured_value)
+        unit = alert.unit
+        threshold = _finite_measurement(alert.threshold)
+        threshold_type = alert.threshold_type
+        facts = alert.message or ""
+    else:
+        try:
+            seance_alert = SeanceAlertModel.objects.select_related(
+                "seance__patient", "seance__machine"
+            ).get(id=int(alert_id))
+        except (SeanceAlertModel.DoesNotExist, ValueError, TypeError):
+            return _json_err("Alert not found", status=404)
+        parameter = seance_alert.alert_type
+        severity = seance_alert.danger_level
+        facts = seance_alert.message or ""
+
+    guidance = build_alert_guidance(
+        parameter=parameter,
+        severity=severity,
+        measured_value=measured_value,
+        unit=unit,
+        threshold=threshold,
+        threshold_type=threshold_type,
+    )
+    explanation = explain_alert(
+        parameter=parameter or "paramètre non précisé",
+        severity=severity or "inconnue",
+        measured_value=measured_value,
+        unit=unit or "",
+        threshold=threshold,
+        threshold_type=threshold_type or "non précisé",
+        facts=facts,
+    )
+    # La guidance déterministe est toujours renvoyée : elle ne dépend d'aucun
+    # fournisseur externe et reste la référence en cas d'échec IA.
+    return _json_ok({
+        "alert_id": str(alert_id),
+        "ai_guidance": guidance,
+        "ai_explanation": explanation,
+        "disclaimer": explanation.get("disclaimer"),
+    })
+
+
+def _apply_alert_action(request, alert_id, action):
+    """Applique une transition de cycle de vie et renvoie son resultat.
+
+    La transition elle-meme est centralisee dans monitoring.alerte : le Web
+    et l'API partagent donc exactement les memes regles (transitions
+    autorisees, cooldown, escalade, trace d'audit).
+    """
+    from monitoring.alerte import change_alert_status
+
+    try:
+        body = json.loads(request.body or "{}")
+    except (json.JSONDecodeError, ValueError):
+        body = {}
+    note = (body.get("note") or body.get("commentaire") or "").strip() or None
+
+    user = request.current_user
     try:
         with transaction.atomic():
-            m_alert = Alerte.objects.select_related("source_alert").get(id=alert_id)
-            if m_alert.status == "RESOLVED":
-                return _json_ok(message="Alert already resolved")
-            m_alert.status = "RESOLVED"
-            m_alert.save(update_fields=["status"])
-            if m_alert.source_alert_id:
-                m_alert.source_alert.status = "RESOLVED"
-                m_alert.source_alert.save(update_fields=["status"])
-                Alerte.objects.filter(source_alert_id=m_alert.source_alert_id).update(
-                    status="RESOLVED"
+            try:
+                alert = Alerte.objects.select_related("source_alert").get(id=alert_id)
+            except (Alerte.DoesNotExist, ValidationError, ValueError):
+                seance_alert = SeanceAlert.objects.get(id=int(alert_id))
+                updated, message = change_alert_status(
+                    seance_alert, action, user=user, note=note
                 )
-        return _json_ok(message="Alert resolved")
-    except (Alerte.DoesNotExist, ValidationError):
-        try:
-            with transaction.atomic():
-                alert_int_id = int(alert_id)
-                s_alert = SeanceAlert.objects.get(id=alert_int_id)
-                if s_alert.status == "RESOLVED":
-                    return _json_ok(message="Alert already resolved")
-                s_alert.status = "RESOLVED"
-                s_alert.save(update_fields=["status"])
-                Alerte.objects.filter(source_alert=s_alert).exclude(status="RESOLVED").update(status="RESOLVED")
-            return _json_ok(message="Alert resolved")
-        except (ValueError, SeanceAlert.DoesNotExist):
-            return _json_err("Alert not found", status=404)
+                return _json_ok(
+                    _seance_alert_dict(updated),
+                    message=message,
+                    status=updated.status,
+                )
+
+            updated, message = change_alert_status(
+                alert, action, user=user, note=note
+            )
+            payload = _measurement_alert_dict(updated)
+            if updated.source_alert_id:
+                payload["source_alert"] = _seance_alert_dict(updated.source_alert)
+            return _json_ok(payload, message=message, status=updated.status)
+    except SeanceAlert.DoesNotExist:
+        return _json_err("Alert not found", status=404)
+    except ValueError as exc:
+        return _json_err(str(exc), status=409)
+
+
+
+def _audit_fields(alert):
+    """Champs d'audit communs aux deux familles d'alertes."""
+    changed_by = getattr(alert, "status_changed_by", None)
+    resolved_by = getattr(alert, "resolved_by", None)
+    return {
+        "status": alert.status,
+        "status_changed_at": alert.status_changed_at.isoformat()
+        if getattr(alert, "status_changed_at", None)
+        else None,
+        "status_changed_by": changed_by.username if changed_by else None,
+        "status_note": getattr(alert, "status_note", None) or "",
+        "acknowledged_at": alert.acknowledged_at.isoformat()
+        if getattr(alert, "acknowledged_at", None)
+        else None,
+        "resolved_at": alert.resolved_at.isoformat()
+        if getattr(alert, "resolved_at", None)
+        else None,
+        "resolved_by": resolved_by.username if resolved_by else None,
+        "escalation_level": getattr(alert, "escalation_level", 0) or 0,
+    }
+
+
+def _seance_alert_dict(alert):
+    seance = getattr(alert, "seance", None)
+    provenance_source, simulated = provenance_alerte(alert)
+    return {
+        "id": alert.id,
+        "source": "seances.Alert",
+        "provenance_source": provenance_source,
+        "is_simulated": simulated,
+        "is_clinical": est_alerte_clinique(provenance_source, simulated),
+        "session_id": str(seance.id) if seance else None,
+        "patient": str(seance.patient) if seance and seance.patient else None,
+        "machine": seance.machine.machine_id if seance and seance.machine else None,
+        "alert_type": alert.alert_type,
+        "message": alert.message,
+        "danger_level": alert.danger_level,
+        "severity": alert.danger_level,
+        "recommended_action": alert.recommended_action,
+        "timestamp": alert.timestamp.isoformat() if alert.timestamp else None,
+        "created_at": alert.timestamp.isoformat() if alert.timestamp else None,
+        **_audit_fields(alert),
+    }
+
+
+def _measurement_alert_dict(alert):
+    seance = alert.reading.seance if getattr(alert, "reading", None) else None
+    provenance_source, simulated = provenance_alerte(alert)
+    parameter = alert.parameter if alert.parameter in {
+        "Debit_sang", "Taux_UF", "PA", "PTM", "PV", "Volume_UF", "Heparine"
+    } else None
+    measured_value = _finite_measurement(alert.measured_value)
+    threshold = _finite_measurement(alert.threshold)
+    # Guidance déterministe (aucun appel IA) : identique à celle consommée par
+    # le tableau de bord Web (`recent_alerts[*].ai_guidance`). Le mobile affiche
+    # donc la même explication, sans requête supplémentaire.
+    ai_guidance = build_alert_guidance(
+        parameter=parameter,
+        severity=alert.niveau,
+        measured_value=measured_value,
+        unit=alert.unit,
+        threshold=threshold,
+        threshold_type=alert.threshold_type,
+    )
+    return {
+        "id": str(alert.id),
+        "source": "monitoring.Alerte",
+        "provenance_source": provenance_source,
+        "is_simulated": simulated,
+        "is_clinical": est_alerte_clinique(provenance_source, simulated),
+        "session_id": str(seance.id) if seance else None,
+        "patient": str(seance.patient) if seance and seance.patient else None,
+        "machine": seance.machine.machine_id if seance and seance.machine else None,
+        "alert_type": alert.parameter or "Measurement Threshold",
+        "message": alert.message,
+        "danger_level": alert.niveau,
+        "severity": alert.niveau,
+        "recommended_action": "Verifier le statut du patient et les parametres de la machine",
+        "status": alert.status,
+        "timestamp": alert.timestamp.isoformat() if alert.timestamp else None,
+        "created_at": alert.timestamp.isoformat() if alert.timestamp else None,
+        "parameter": alert.parameter,
+        "measured_value": alert.measured_value,
+        "unit": alert.unit,
+        "threshold": alert.threshold,
+        "threshold_type": alert.threshold_type,
+        "origin": getattr(alert, "origin", "THRESHOLD"),
+        "measurement_id": str(alert.reading_id) if alert.reading_id else None,
+        "ai_guidance": ai_guidance,
+        **_audit_fields(alert),
+    }
+
+
+
+@api_login_required
+def api_session_trends(request, session_id):
+    """Tendance observee des parametres d'une seance.
+
+    Reponse explicite `INSUFFICIENT_DATA` quand l'historique ne permet pas
+    de calculer une tendance : aucune prevision n'est fabriquee.
+    """
+    from monitoring.trends import analyse_seance, persist_analysis
+
+    if request.method != "GET":
+        return _json_err("GET required", status=405)
+    try:
+        seance = Seance.objects.get(id=session_id)
+    except (Seance.DoesNotExist, ValueError, ValidationError):
+        return _json_err("Session not found", status=404)
+
+    window_minutes = 180
+    try:
+        window_minutes = int(request.GET.get("window", window_minutes))
+    except (TypeError, ValueError):
+        pass
+    window_minutes = max(5, min(window_minutes, 24 * 60))
+
+    min_samples = 3
+    try:
+        min_samples = max(2, int(request.GET.get("min_samples", min_samples)))
+    except (TypeError, ValueError):
+        pass
+
+    analysis = analyse_seance(
+        seance, window_minutes=window_minutes, min_samples=min_samples
+    )
+    if request.GET.get("save") in ("1", "true", "True"):
+        analysis["stored"] = len(persist_analysis(seance, analysis))
+    return _json_ok(analysis)
+
+
+@api_auth_required
+def api_supervisor_health(request):
+    """Etat technique de la chaine (base, IA, broker, fraicheur, tampon).
+
+    Ces controles sont techniques : ils ne se substituent pas aux alertes
+    cliniques et ne sont jamais presentes comme telles. Ils ne contiennent
+    aucune donnee patient, ils sont donc ouverts a tout profil connu de
+    l'application (y compris le technicien, qui entretient le parc).
+    """
+    from monitoring.supervisor import health_report
+
+    if request.method != "GET":
+        return _json_err("GET required", status=405)
+    if not _has_role(
+        request.current_user, "Admin", "Docteur", "Infirmier", "Technicien"
+    ):
+        return _json_err("Forbidden", status=403)
+    report = health_report(record=True)
+    return _json_ok(report)
+
+
+@api_auth_required
+def api_system_alerts(request):
+    """Alertes techniques persistees (distinctes des alertes cliniques)."""
+    from monitoring.models import SystemAlert
+
+    if request.method != "GET":
+        return _json_err("GET required", status=405)
+    if not _has_role(
+        request.current_user, "Admin", "Docteur", "Infirmier", "Technicien"
+    ):
+        return _json_err("Forbidden", status=403)
+    query = SystemAlert.objects.all()
+    status_filter = (request.GET.get("status") or "").strip().upper()
+    if status_filter in ("OPEN", "ACK", "RESOLVED"):
+        query = query.filter(status=status_filter)
+    alerts = [
+        {
+            "id": alert.id,
+            "component": alert.component,
+            "code": alert.code,
+            "severity": alert.severity,
+            "status": alert.status,
+            "message": alert.message,
+            "details": alert.details or {},
+            "occurrences": alert.occurrences,
+            "first_seen": alert.first_seen.isoformat() if alert.first_seen else None,
+            "last_seen": alert.last_seen.isoformat() if alert.last_seen else None,
+            "resolved_at": alert.resolved_at.isoformat() if alert.resolved_at else None,
+        }
+        for alert in query[:100]
+    ]
+    return _json_ok(alerts, count=len(alerts))
+
+
+@api_auth_required
+def api_system_alert_ack(request, alert_id):
+    """Acquitte une alerte technique (administrateur)."""
+    from monitoring.models import SystemAlert
+
+    if request.method != "POST":
+        return _json_err("POST required", status=405)
+    if not _has_role(request.current_user, "Admin"):
+        return _json_err("Forbidden", status=403)
+    alert = SystemAlert.objects.filter(id=alert_id).first()
+    if not alert:
+        return _json_err("System alert not found", status=404)
+    if alert.status == "RESOLVED":
+        return _json_err("Alert is already resolved", status=409)
+    alert.status = "ACK"
+    alert.save(update_fields=["status"])
+    return _json_ok({"id": alert.id, "status": alert.status}, message="Alert acknowledged")
+
 
 @api_login_required
 def api_dashboard(request):
@@ -1328,6 +1601,13 @@ def api_seance_debit(request):
 @csrf_exempt
 @edge_api_key_required
 def push_measurement(request):
+    """Entree HTTP de l'edge (repli de l'acquisition MQTT).
+
+    Meme contrat de fiabilite que le chemin MQTT : la provenance est
+    conservee, les doublons sont ecartes, une valeur invalide n'est jamais
+    remplacee par une valeur plausible et une mesure rejetee ne declenche
+    aucune decision clinique.
+    """
     if request.method != "POST":
         return _json_err("POST required", status=405)
     try:
@@ -1341,6 +1621,9 @@ def push_measurement(request):
                 data = {}
             image_file = None
 
+        if not isinstance(data, dict):
+            return _json_err("Invalid JSON payload", status=400)
+
         machine_id = data.get("machine_id") or "M001"
         try:
             machine = Machine.objects.get(machine_id=machine_id)
@@ -1349,33 +1632,41 @@ def push_measurement(request):
 
         seance = Seance.objects.filter(machine=machine, status="en cours").first()
         if not seance:
-            # Avant, on retombait sur la séance la plus récente quel que soit son
-            # statut : une mesure arrivant machine au repos était rattachée en
-            # silence à une séance déjà terminée, faussant son historique et le
-            # rapport généré ensuite. Mieux vaut refuser la mesure.
+            # Avant, on retombait sur la seance la plus recente quel que soit son
+            # statut : une mesure arrivant machine au repos etait rattachee en
+            # silence a une seance deja terminee, faussant son historique et le
+            # rapport genere ensuite. Mieux vaut refuser la mesure.
             return _json_err(
-                f"Aucune séance en cours sur la machine '{machine_id}'. "
-                "Démarrez la séance avant d'envoyer des mesures.",
+                f"Aucune seance en cours sur la machine '{machine_id}'. "
+                "Demarrez la seance avant d'envoyer des mesures.",
                 status=409,
             )
 
+        # Deduplication : la meme publication peut etre rejouee (reconnexion
+        # MQTT, QoS 1, reprise du tampon hors ligne).
+        message_id = data.get("message_id") or data.get("msg_id")
+        if message_id:
+            message_id = str(message_id)[:128]
+            if LiveMeasurement.objects.filter(message_id=message_id).exists():
+                return _json_ok(
+                    data={"status": "DUPLICATE", "message_id": message_id},
+                    duplicate=True,
+                    message="Message deja traite, ignore.",
+                )
+
         from monitoring.validation import validate_dialysis_data
+
         val_res = validate_dialysis_data(data)
         vd = val_res["validated_data"]
+        source, _source_declared = normalise_source_declaree(
+            data.get("_source"), defaut=SOURCE_HTTP_PUSH
+        )
 
-        # La source déclarée par le client est assainie : une valeur inconnue
-        # devient « source_inconnue » et ne sera pas présentée comme un
-        # relevé clinique.
-        source, _declaree = normalise_source_declaree(data.get("_source"))
-        if not has_usable_values(vd):
-            # Le client a poussé des valeurs, mais aucune n'est exploitable.
-            # C'est une erreur de client : rien n'est enregistré, et on ne
-            # remplace jamais la valeur manquante par une constante.
-            return _json_err(
-                "Aucune valeur exploitable dans la charge utile : "
-                "la mesure n'a pas été enregistrée.",
-                status=422,
-            )
+        if val_res["status"] == "INVALID":
+            # Extraction vide ou entierement rejetee : la ligne est conservee
+            # pour la tracabilite, mais elle ne porte aucune valeur et ne
+            # declenchera aucune alerte.
+            vd = {key: None for key in vd}
 
         measurement = LiveMeasurement.objects.create(
             seance=seance,
@@ -1389,21 +1680,33 @@ def push_measurement(request):
             source=source,
             status_validation=val_res["status"],
             image=image_file if image_file else None,
+            message_id=message_id,
+            received_at=timezone.now(),
+            extraction_source=data.get("_source", "HTTP_PUSH"),
+            extraction_model=data.get("_model"),
+            # Meme regle que le chemin MQTT : `FAILED` est reserve a un echec
+            # d'extraction effectif, un payload vide vaut `NO_DATA`.
+            extraction_status=val_res.get("extraction_status", "NO_DATA"),
+            extraction_latency_ms=data.get("_latency_ms"),
+            field_status=val_res.get("field_status", {}),
+            validation_errors=val_res.get("errors", []),
+            rules_version=val_res.get("rules_version"),
         )
 
         from monitoring.alerte import analyser_mesure
+
         alerts_created = analyser_mesure(measurement)
 
         # analyser_mesure ne renvoie que les seances.Alert ; les monitoring.Alerte
-        # miroirs étaient créées mais jamais comptées dans la réponse.
-        # _json_ok imbrique `data` ; les compteurs sont attendus à la racine.
-        # analyser_mesure ne renvoie que les seances.Alert : les monitoring.Alerte
-        # miroirs étaient bien créées, mais jamais comptées nulle part.
+        # miroirs etaient creees mais jamais comptees dans la reponse.
+        # _json_ok imbrique `data` ; les compteurs sont attendus a la racine.
         return _json_ok(
             data={
                 "id": str(measurement.id),
                 "status": val_res["status"],
-                "alerts_created": len(alerts_created),   # conservé : clé historique
+                "field_status": val_res.get("field_status", {}),
+                "validation_errors": val_res.get("errors", []),
+                "alerts_created": len(alerts_created),   # conserve : cle historique
             },
             seance_alerts_created=len(alerts_created),
             monitoring_alerts_created=measurement.alertes.count(),
@@ -1411,30 +1714,9 @@ def push_measurement(request):
     except Exception as e:
         return _json_err(str(e), status=500)
 
+
 CRITICAL_LEVELS = {"HIGH", "RED", "CRITIQUE"}
 WARNING_LEVELS = {"MEDIUM", "YELLOW", "ALERTE"}
-
-#: Une mesure « non nulle » : au moins un paramètre a été relevé.
-MESURE_NON_NULLE = (
-    Q(Debit_sang__isnull=False) | Q(PA__isnull=False) | Q(PV__isnull=False)
-    | Q(PTM__isnull=False) | Q(Volume_UF__isnull=False) | Q(Taux_UF__isnull=False)
-    | Q(Heparine__isnull=False)
-)
-
-
-def _derniere_mesure(seance):
-    """Dernière mesure réellement disponible pour une séance.
-
-    Une tentative de lecture restée infructueuse (source illisible) est
-    conservée pour la traçabilité, mais ses valeurs sont nulles : elle ne
-    doit pas masquer le dernier relevé exploitable.
-    """
-    return (
-        LiveMeasurement.objects.filter(seance=seance)
-        .filter(MESURE_NON_NULLE)
-        .order_by("-timestamp")
-        .first()
-    )
 
 
 def _measurement_status(alerts):
@@ -1532,7 +1814,6 @@ def api_monitoring_live(request):
     )
     active_alert_query = (
         Alerte.objects.filter(status__in=["NEW", "ACK"])
-        .filter(reading__seance__status="en cours")
         .select_related("reading__seance__patient", "reading__seance__machine")
         .order_by("-timestamp")
     )
@@ -1561,7 +1842,7 @@ def api_monitoring_live(request):
     severity_rank = {"critical": 3, "warning": 2, "information": 1, "unknown": 0}
 
     for seance in active_seances:
-        last = _derniere_mesure(seance)
+        last = LiveMeasurement.objects.filter(seance=seance).order_by("-timestamp").first()
         patient = seance.patient
         if seance.machine_id:
             in_use_machine_ids.add(seance.machine_id)
@@ -1607,20 +1888,6 @@ def api_monitoring_live(request):
             if elapsed_minutes is not None and duration_minutes
             else None
         )
-
-        # Séance « hors délai » : la durée prévue est dépassée alors que la
-        # séance est toujours en cours. Elle n'est PAS fermée automatiquement
-        # (une fin de séance est une décision de soin) : elle est signalée,
-        # pour qu'une reprise humaine décide.
-        expected_end = None
-        is_stale = False
-        if start_hour and seance.session_date and duration_minutes:
-            expected_end = session_start + timedelta(minutes=duration_minutes)
-            is_stale = now > expected_end
-        else:
-            # Séance « en cours » sans planning : impossible de vérifier
-            # qu'elle est encore dans les temps, donc signalée comme telle.
-            is_stale = True
         if patient:
             patient_session_statuses.setdefault(patient.id, []).append(
                 (has_valid_measurement, status)
@@ -1638,16 +1905,18 @@ def api_monitoring_live(request):
             "alert_level": alert_level,
             "has_measurement": last is not None,
             "has_valid_measurement": has_valid_measurement,
+            # Etat de fiabilite de la derniere mesure : une extraction en
+            # echec ou une validation rejetee ne doit pas se lire comme une
+            # donnee de patient fiable.
+            "validation_status": last.status_validation if last else None,
+            "extraction_status": last.extraction_status if last else None,
             "elapsed_minutes": elapsed_minutes,
             "remaining_minutes": remaining_minutes,
             "progress": progress,
-            "expected_end": expected_end.isoformat() if expected_end else None,
-            "is_stale": is_stale,
             "start_hour": start_hour.isoformat() if start_hour else None,
             "duration_minutes": duration_minutes or None,
             "metrics": metrics,
             "source": last.source if last else None,
-            "is_simulated": is_simulated(last.source) if last else False,
             "timestamp": last.timestamp.isoformat() if last and last.timestamp else None,
         })
 
@@ -1675,7 +1944,6 @@ def api_monitoring_live(request):
             operator = "<" if alert.threshold_type.endswith("_min") else ">"
             threshold_kind = "critique" if alert.threshold_type.startswith("critical_") else "avertissement"
             reference = f"{operator} {threshold:g} {alert.unit or ''} ({threshold_kind})".strip()
-        source_alerte, simule_alerte = provenance_alerte(alert)
         recent_alerts.append({
             "id": str(alert.id),
             "niveau": alert.niveau,
@@ -1691,26 +1959,33 @@ def api_monitoring_live(request):
             "timestamp": alert.timestamp.isoformat() if alert.timestamp else None,
             "ai_guidance": ai_guidance,
             "session_id": str(seance.id) if seance else None,
-            "source": source_alerte,
-            "is_simulated": simule_alerte,
-            "is_clinical": est_alerte_clinique(source_alerte, simule_alerte),
+            "escalation_level": getattr(alert, "escalation_level", 0) or 0,
+            "origin": getattr(alert, "origin", "THRESHOLD"),
+            "status_changed_at": alert.status_changed_at.isoformat()
+            if getattr(alert, "status_changed_at", None)
+            else None,
+            "status_changed_by": (
+                alert.status_changed_by.username
+                if getattr(alert, "status_changed_by", None)
+                else None
+            ),
+            "status_note": getattr(alert, "status_note", None) or "",
+            "acknowledged_at": alert.acknowledged_at.isoformat()
+            if getattr(alert, "acknowledged_at", None)
+            else None,
         })
 
     total_machines = Machine.objects.count()
     available_machines = Machine.objects.filter(status="Prete").exclude(
         id__in=in_use_machine_ids
     ).count()
-    # Compteurs cliniques : une alerte issue d'une mesure simulée ou d'une
-    # origine non identifiée ne compte pas comme un événement clinique.
     critical_alerts = sum(
         1 for alert in active_alerts
         if _as_monitoring_severity(alert.niveau) == "critical"
-        and est_alerte_clinique(*provenance_alerte(alert))
     )
     warning_alerts = sum(
         1 for alert in active_alerts
         if _as_monitoring_severity(alert.niveau) == "warning"
-        and est_alerte_clinique(*provenance_alerte(alert))
     )
     active_patients_count = len({
         seance.patient_id for seance in active_seances if seance.patient_id
@@ -2183,38 +2458,60 @@ def api_agent_resume_seance(request):
 
 
 @csrf_exempt
-@agent_auth_required
+@api_auth_required
 def api_agent_superadmin(request):
     """
     POST /api/agent/superadmin/
-    Boucle ReAct / Chat SuperAdmin mentionné dans le rapport.
-    Payload: {"question": "...", "session_id": "..."}
+    Assistant operationnel : repond a partir de la base via une liste
+    blanche d'outils, sans jamais inventer de donnee.
+
+    L'acces est reserve a l'administrateur (le point d'entree porte le nom
+    SuperAdmin) et l'assistant ne dispose d'aucun outil d'ecriture : aucune
+    action irreversible n'est exposee, donc aucune confirmation n'est
+    requise dans cette version.
     """
     if request.method != "POST":
         return JsonResponse({"success": False, "error": "POST method required"}, status=405)
+
+    user = request.current_user
+    if not _has_role(user, "Admin"):
+        return _json_err("Forbidden", status=403)
 
     try:
         body = json.loads(request.body or "{}")
     except json.JSONDecodeError:
         return JsonResponse({"success": False, "error": "Invalid JSON"}, status=400)
 
-    question = (body.get("question") or "").strip()
-    if not question or len(question) < 2:
-        return JsonResponse({"success": False, "error": "Question invalide"}, status=400)
+    from monitoring.assistant import answer, sanitise_question
 
-    reponse = f"Agent SuperAdmin: Traitement de la demande '{question}'. Le système Dialyse fonctionne normalement."
-    
+    question = sanitise_question(body.get("question") or "")
+    result = answer(question, user)
+
     try:
         from monitoring.models import ConversationLog
-        ConversationLog.objects.create(message=question, response=reponse)
+
+        ConversationLog.objects.create(message=question, response=result["answer"])
     except Exception:
         pass
 
-    return JsonResponse({
-        "success": True,
-        "type": "info",
-        "question": question,
-        "reponse": reponse,
-        "final_answer": reponse,
-        "_meta": {"iterations": 1, "is_dangerous": False}
-    }, status=200)
+    return JsonResponse(
+        {
+            "success": True,
+            "type": "info",
+            "question": question,
+            "reponse": result["answer"],
+            "final_answer": result["answer"],
+            "tool": result.get("tool"),
+            "tool_label": result.get("tool_label"),
+            "data": result.get("data", {}),
+            "allowed_tools": result.get("allowed_tools", []),
+            "refused": result.get("refused", False),
+            "_meta": {
+                "iterations": 1,
+                "is_dangerous": False,
+                "deterministic": True,
+                "read_only": True,
+            },
+        },
+        status=200,
+    )

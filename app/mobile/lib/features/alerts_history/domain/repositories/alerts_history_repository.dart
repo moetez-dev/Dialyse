@@ -8,5 +8,8 @@ abstract class AlertsHistoryRepository {
 
   Future<void> ackAlert(String alertId);
 
+  /// Passe l'alerte en cours de traitement (prise en charge).
+  Future<void> startAlert(String alertId);
+
   Future<void> resolveAlert(String alertId);
 }

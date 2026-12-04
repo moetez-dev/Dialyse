@@ -23,6 +23,9 @@ class AlertsHistoryRepositoryImpl implements AlertsHistoryRepository {
   Future<void> ackAlert(String alertId) => _datasource.ackAlert(alertId);
 
   @override
+  Future<void> startAlert(String alertId) => _datasource.startAlert(alertId);
+
+  @override
   Future<void> resolveAlert(String alertId) =>
       _datasource.resolveAlert(alertId);
 }

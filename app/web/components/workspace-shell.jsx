@@ -141,7 +141,7 @@ export function WorkspaceShell({ children }) {
               <Icon name="activity" />
             </span>
             <span className="min-w-0 truncate font-serif text-[17px] font-semibold tracking-tight text-body">
-              Dialyse&nbsp;Manager
+              PFA-Dialyse
             </span>
           </Link>
 

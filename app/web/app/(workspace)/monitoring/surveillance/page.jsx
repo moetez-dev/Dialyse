@@ -1,7 +1,7 @@
 import { LiveSurveillance } from '../../../../components/live-surveillance';
 
 export const metadata = {
-  title: 'Surveillance | Dialyse Manager',
+  title: 'Surveillance | PFA-Dialyse',
 };
 
 export default function SurveillancePage() {

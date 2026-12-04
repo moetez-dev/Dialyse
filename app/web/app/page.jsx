@@ -61,7 +61,7 @@ export default function HomePage() {
               <Icon name="activity" />
             </span>
             <span className="font-serif text-[17px] font-semibold tracking-tight text-body">
-              Dialyse&nbsp;Manager
+              PFA-Dialyse
             </span>
           </Link>
 
@@ -75,10 +75,16 @@ export default function HomePage() {
           <div className="ml-auto md:ml-0"><ThemeToggleStandalone /></div>
 
           <Link
-            href="/connexion"
+            href="/demo/"
+            className="hidden rounded-lg border border-line px-4 py-2 text-sm font-medium text-body hover:bg-surface-sunken sm:inline-flex"
+          >
+            Démonstration
+          </Link>
+          <Link
+            href="/connexion/"
             className="rounded-lg bg-brand-700 px-4 py-2 text-sm font-medium text-white hover:bg-brand-800"
           >
-            Se connecter
+            Accéder à la plateforme
           </Link>
         </div>
       </header>
@@ -91,24 +97,29 @@ export default function HomePage() {
               Surveiller douze postes sans quitter le chevet du patient.
             </h1>
             <p className="mt-6 text-[17px] leading-relaxed text-body-soft">
-              Dialyse Manager relève en continu les paramètres de chaque générateur,
+              PFA-Dialyse relève en continu les paramètres de chaque générateur,
               signale un écart dès qu&apos;il apparaît, et constitue le dossier de séance
               pendant que vous soignez.
             </p>
             <div className="mt-9 flex flex-wrap items-center gap-3">
               <Link
-                href="/connexion"
+                href="/connexion/"
                 className="rounded-lg bg-brand-700 px-5 py-2.5 text-sm font-medium text-white hover:bg-brand-800"
               >
-                Se connecter
+                Accéder à la plateforme
               </Link>
-              <a
-                href="#surveillance"
-                className="rounded-lg border border-line px-5 py-2.5 text-sm font-medium text-body hover:bg-surface-sunken"
+              <Link
+                href="/demo/"
+                className="inline-flex items-center gap-2 rounded-lg border border-line px-5 py-2.5 text-sm font-medium text-body hover:bg-surface-sunken"
               >
-                Comment ça fonctionne
-              </a>
+                <Icon name="play" className="h-4 w-4" />
+                Lancer la démonstration
+              </Link>
             </div>
+            <p className="mt-4 text-xs leading-relaxed text-body-faint">
+              La démonstration utilise un compte local et un environnement isolé.
+              Aucun identifiant n&apos;est prérempli ni exposé dans la page.
+            </p>
             <p className="mt-7 max-w-md text-sm leading-relaxed text-body-faint">
               Conçu pour les unités d&apos;hémodialyse : un poste de surveillance partagé
               par l&apos;équipe soignante, alimenté directement par les générateurs.
@@ -150,8 +161,63 @@ export default function HomePage() {
             </div>
 
             <p className="mt-4 px-1 text-xs text-body-faint">
-              Exemple de l&apos;écran de surveillance. Les valeurs proviennent des générateurs.
+              Aperçu illustratif — cet écran n&apos;est pas connecté à des patients réels.
             </p>
+          </div>
+        </div>
+      </section>
+
+      {/* ───────────── démonstration interactive ───────────── */}
+      <section className="border-b border-line bg-surface">
+        <div className="mx-auto max-w-6xl px-5 py-14 lg:py-16">
+          <div className="grid gap-8 rounded-card border border-brand-200 bg-brand-50/60 p-6 dark:border-brand-900 dark:bg-brand-950/30 sm:p-8 lg:grid-cols-[1.2fr_0.8fr] lg:items-center">
+            <div>
+              <p className="inline-flex items-center gap-2 rounded-full border border-brand-300 bg-surface px-3 py-1 text-xs font-medium text-brand-800 dark:border-brand-800 dark:text-brand-200">
+                <Icon name="play" className="h-3.5 w-3.5" />
+                Parcours guidé en 10 étapes
+              </p>
+              <h2 className="mt-4 font-serif text-[1.65rem] leading-snug tracking-tight text-body sm:text-[2rem]">
+                Une démonstration qui prouve le pipeline, pas une maquette.
+              </h2>
+              <p className="mt-3 max-w-2xl text-[15px] leading-relaxed text-body-soft">
+                Connexion réelle, télémétrie MQTT, alerte critique déterministe,
+                OCR sur JPEG synthétique, historique et contrôle des rôles. Chaque
+                résultat affiché est relu dans la base après traitement.
+              </p>
+              <div className="mt-6 flex flex-wrap gap-3">
+                <Link
+                  href="/demo/"
+                  className="inline-flex items-center gap-2 rounded-lg bg-brand-700 px-5 py-2.5 text-sm font-medium text-white hover:bg-brand-800"
+                >
+                  Lancer la démonstration
+                  <Icon name="arrow-right" className="h-4 w-4" />
+                </Link>
+                <a
+                  href="#surveillance"
+                  className="rounded-lg border border-line bg-surface px-5 py-2.5 text-sm font-medium text-body hover:bg-surface-sunken"
+                >
+                  Comprendre la surveillance
+                </a>
+              </div>
+            </div>
+            <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-1">
+              {[
+                ['shield', 'Accès contrôlé', 'Session Django, rôles Admin, Docteur et Infirmier.'],
+                ['database', 'Données isolées', 'Machine DEMO-01, patient et séance marqués.'],
+                ['alert-triangle', 'Seuils réels', 'Le moteur déterministe crée les alertes.'],
+                ['image', 'OCR vérifiable', 'Image synthétique ou JPEG local, sans caméra.'],
+              ].map(([icon, title, text]) => (
+                <div key={title} className="flex items-start gap-3 rounded-lg border border-line bg-surface p-3">
+                  <span className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-brand-50 text-brand-700 dark:bg-brand-950 dark:text-brand-300">
+                    <Icon name={icon} className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <dt className="text-sm font-medium text-body">{title}</dt>
+                    <dd className="mt-0.5 text-xs leading-relaxed text-body-soft">{text}</dd>
+                  </div>
+                </div>
+              ))}
+            </dl>
           </div>
         </div>
       </section>
@@ -175,7 +241,7 @@ export default function HomePage() {
                 retranscription est une occasion d&apos;erreur.
               </p>
               <p className="text-body">
-                Dialyse Manager supprime le relevé manuel : les valeurs arrivent seules,
+                PFA-Dialyse supprime le relevé manuel : les valeurs arrivent seules,
                 en continu, et le dossier se remplit au fil de la séance.
               </p>
             </div>
@@ -350,7 +416,7 @@ export default function HomePage() {
               service. Les comptes sont créés en interne, il n&apos;y a pas d&apos;inscription.
             </p>
             <Link
-              href="/connexion"
+              href="/connexion/"
               className="mt-7 inline-block rounded-lg bg-white px-6 py-2.5 text-sm font-medium text-brand-900 hover:bg-brand-50"
             >
               Se connecter
@@ -365,7 +431,7 @@ export default function HomePage() {
             <span className="grid h-7 w-7 place-items-center rounded-md bg-brand-700 text-white">
               <Icon name="activity" className="h-4 w-4" />
             </span>
-            <span className="font-medium text-body-soft">Dialyse Manager</span>
+            <span className="font-medium text-body-soft">PFA-Dialyse</span>
           </div>
           <p className="sm:ml-auto">Système de surveillance des séances d&apos;hémodialyse.</p>
         </div>

@@ -1,9 +1,11 @@
+import '../../domain/entities/alert_guidance.dart';
 import '../../domain/entities/alert_history_entity.dart';
 
 class AlertHistoryModel {
   const AlertHistoryModel._();
 
   static AlertHistoryEntity fromJson(Map<String, dynamic> json) {
+    final rawGuidance = json['ai_guidance'];
     return AlertHistoryEntity(
       id: json['id']?.toString() ?? '',
       source: json['source']?.toString() ?? '',
@@ -19,6 +21,9 @@ class AlertHistoryModel {
       recommendedAction: json['recommended_action']?.toString() ?? '',
       status: json['status']?.toString() ?? 'NEW',
       timestamp: json['timestamp']?.toString(),
+      guidance: rawGuidance is Map<String, dynamic>
+          ? AlertGuidance.fromJson(rawGuidance)
+          : AlertGuidance.empty,
     );
   }
 

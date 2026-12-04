@@ -1,11 +1,22 @@
-import json
 import math
 
-import requests
+from django.conf import settings
+
+import ai_provider
+
+AI_DISCLAIMER = (
+    "Analyse générée par une intelligence artificielle expérimentale — "
+    "aide à la décision uniquement, ne remplace pas le jugement clinique."
+)
 
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
-OLLAMA_MODEL = "qwen2.5:3b"
+def _ollama_settings():
+    """Configuration du modèle local, lue depuis les settings Django."""
+    return {
+        "url": getattr(settings, "OLLAMA_CHAT_URL", "http://127.0.0.1:11434/api/chat"),
+        "model": getattr(settings, "OLLAMA_MODEL", "qwen2.5:3b"),
+        "timeout": float(getattr(settings, "OLLAMA_TIMEOUT_SECONDS", 60)),
+    }
 
 
 ALERT_GUIDANCE_RULES = {
@@ -51,6 +62,8 @@ SEVERITY_LEVELS = {
     "WARNING": "avertissement",
     "WARN": "avertissement",
 }
+
+RISK_LEVELS = {"LOW", "MEDIUM", "HIGH"}
 
 
 def build_alert_guidance(parameter, severity, measured_value, unit, threshold, threshold_type):
@@ -149,12 +162,17 @@ def build_alert_guidance(parameter, severity, measured_value, unit, threshold, t
 
 def analyze_measurement(measurement: dict) -> dict:
     """
-    Analyze dialysis measurements using local Ollama model.
+    Analyze dialysis measurements with the centralised AI provider
+    (Gemini en premier, Ollama en repli).
 
     IMPORTANT:
     This AI analysis is advisory only.
     Safety threshold alerts remain handled separately
     by monitoring/alerte.py.
+
+    The function never invents a value: when no provider answers with a
+    usable answer, the response says so explicitly and `risk_level` stays
+    "UNKNOWN" instead of defaulting to a reassuring "LOW".
     """
 
     prompt = f"""
@@ -191,49 +209,117 @@ risk_level must be one of:
 LOW, MEDIUM, HIGH
 """
 
-    payload = {
-        "model": OLLAMA_MODEL,
-        "messages": [
-            {
-                "role": "user",
-                "content": prompt,
-            }
-        ],
-        "stream": False,
-        "format": "json",
+    result = ai_provider.generate_json(
+        prompt,
+        schema=ai_provider.MEASUREMENT_ANALYSIS_SCHEMA,
+        temperature=0.0,
+        ollama_url=getattr(settings, "OLLAMA_CHAT_URL", None),
+        ollama_model=getattr(settings, "OLLAMA_MODEL", None),
+        ollama_timeout=float(getattr(settings, "OLLAMA_TIMEOUT_SECONDS", 60)),
+    )
+
+    if not result.ok or not isinstance(result.data, dict):
+        return {
+            "success": False,
+            "error": result.error or "Aucun fournisseur IA n'a répondu",
+            "error_code": result.error_code,
+            "provider": result.provider,
+            "model": result.model,
+            "ai_generated": False,
+            "disclaimer": AI_DISCLAIMER,
+        }
+    risk_level = str(result.data.get("risk_level", "")).strip().upper()
+    if risk_level not in RISK_LEVELS:
+        # Un niveau absent ou invalide n'est pas converti en "LOW" :
+        # un "faible risque" par défaut serait une reassurance inventée.
+        risk_level = "UNKNOWN"
+
+    return {
+        "success": True,
+        "provider": result.provider,
+        "model": result.model,
+        "risk_level": risk_level,
+        "analysis": str(result.data.get("analysis", "") or ""),
+        "recommendation": str(result.data.get("recommendation", "") or ""),
+        "ai_generated": True,
+        "disclaimer": AI_DISCLAIMER,
     }
 
-    try:
-        response = requests.post(
-            OLLAMA_URL,
-            json=payload,
-            timeout=60,
-        )
 
-        response.raise_for_status()
+def explain_alert(
+    *,
+    parameter: str,
+    severity: str,
+    measured_value,
+    unit: str,
+    threshold,
+    threshold_type: str,
+    facts: str,
+) -> dict:
+    """Agent d'explication des alertes (rôle 4).
 
-        data = response.json()
+    Produit une explication en langage simple d'une alerte **déjà calculée de
+    façon déterministe** par `monitoring/alerte.py`. Le modèle ne décide de
+    rien : il reformule des faits persistés, distingue ce qui est mesuré de
+    ce qui est incertain, et propose des vérifications — jamais des
+    décisions thérapeutiques.
 
-        content = data["message"]["content"]
+    Sortie validée contre `ALERT_EXPLANATION_SCHEMA` ; en cas d'échec de
+    tous les fournisseurs, `ok=False` et l'appelant conserve l'guidance
+    déterministe de `build_alert_guidance`.
+    """
+    prompt = f"""
+Tu expliques une alerte de surveillance d'un générateur d'hémodialyse à du
+personnel soignant. Tu ne poses aucun diagnostic et tu ne donnes aucune
+consigne thérapeutique.
 
-        result = json.loads(content)
+Faits persistés (calcul déterministe, pas interprétable par le modèle) :
+- paramètre : {parameter}
+- valeur mesurée : {measured_value} {unit}
+- seuil déclenché : {threshold} ({threshold_type})
+- gravité : {severity}
+- contexte : {facts}
 
+Rends UNIQUEMENT un objet JSON :
+{{
+  "fait_mesure": "phrase factuelle reprenant la mesure et le seuil",
+  "incertitudes": ["limites de cette alerte (lecture OCR, inversion PA/PV, seuil non validé médicalement, ...)"],
+  "suggestions": ["vérifications possibles pour l'équipe — sans décision thérapeutique"]
+}}
+"""
+    result = ai_provider.generate_json(
+        prompt,
+        schema=ai_provider.ALERT_EXPLANATION_SCHEMA,
+        temperature=0.0,
+        ollama_url=getattr(settings, "OLLAMA_CHAT_URL", None),
+        ollama_model=getattr(settings, "OLLAMA_MODEL", None),
+        ollama_timeout=float(getattr(settings, "OLLAMA_TIMEOUT_SECONDS", 60)),
+    )
+
+    if not result.ok or not isinstance(result.data, dict):
         return {
-            "success": True,
-            "model": OLLAMA_MODEL,
-            "risk_level": result.get("risk_level", "LOW"),
-            "analysis": result.get("analysis", ""),
-            "recommendation": result.get("recommendation", ""),
+            "ok": False,
+            "error": result.error or "Aucun fournisseur IA n'a répondu",
+            "error_code": result.error_code,
+            "provider": result.provider,
+            "ai_generated": False,
+            "disclaimer": AI_DISCLAIMER,
         }
 
-    except requests.RequestException as exc:
-        return {
-            "success": False,
-            "error": f"Ollama connection error: {exc}",
-        }
-
-    except (KeyError, TypeError, json.JSONDecodeError) as exc:
-        return {
-            "success": False,
-            "error": f"Invalid Ollama response: {exc}",
-        }
+    data = result.data
+    suggestions = data.get("suggestions")
+    uncertainties = data.get("incertitudes")
+    return {
+        "ok": True,
+        "provider": result.provider,
+        "model": result.model,
+        "fait_mesure": str(data.get("fait_mesure", "") or ""),
+        "incertitudes": [str(item) for item in uncertainties if str(item).strip()]
+        if isinstance(uncertainties, list)
+        else [],
+        "suggestions": [str(item) for item in suggestions if str(item).strip()]
+        if isinstance(suggestions, list)
+        else [],
+        "ai_generated": True,
+        "disclaimer": AI_DISCLAIMER,
+    }

@@ -13,7 +13,7 @@ while True:
     data = {
     "machine_id": "M001",
     "Qb": 280,
-    "PA": 220,
+    "PA": 110,
     "PTM": 70,
     "PV": 200,
     "UF_volume": 500

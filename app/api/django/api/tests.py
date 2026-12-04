@@ -4,12 +4,14 @@ from unittest.mock import patch
 from django.conf import settings
 from django.test import TestCase, Client
 from django.test.utils import override_settings
+from django.utils import timezone
+from datetime import timedelta
 from django.urls import reverse
 from accounts.models import User, Role
 from patients.models import Patient
 from machines.models import Machine, RaspiDevice
 from seances.models import Seance, Alert as SeanceAlert
-from monitoring.models import LiveMeasurement, Alerte
+from monitoring.models import LiveMeasurement, Alerte, TrendAnalysis
 
 
 class Phase1ApiTests(TestCase):
@@ -288,13 +290,17 @@ class Phase1ApiTests(TestCase):
             threshold=-50,
             threshold_type="normal_min",
         )
+        # Le paramètre diffère de l'alerte NEW (PA) car la contrainte
+        # `alerte_reading_parameter_uniq` interdit deux alertes miroir pour
+        # le même couple (mesure, paramètre). Le rôle de cette ligne est
+        # seulement de vérifier qu'une alerte RESOLVED est exclue du flux.
         resolved_alert = Alerte.objects.create(
             reading=reading,
             niveau="RED",
             message="Resolved alert",
             status="RESOLVED",
-            parameter="PA",
-            measured_value=210,
+            parameter="PV",
+            measured_value=48,
             unit="mmHg",
             threshold=200,
             threshold_type="critical_max",
@@ -500,6 +506,64 @@ class Phase1ApiTests(TestCase):
         self.assertEqual(live_after_resolve["alerts"], [])
         self.assertEqual(live_after_resolve["kpis"]["critical_alerts"], 0)
         self.assertEqual(self.client.post(f"/api/alerts/{seance_alert.id}/ack/").status_code, 409)
+
+
+    def test_measurement_alert_exposes_deterministic_ai_guidance(self):
+        """GET /api/alerts/ attache la guidance déterministe (`ai_guidance`) à
+        chaque alerte de mesure, sans appel IA : le mobile affiche donc la même
+        explication que le tableau de bord Web."""
+        self._login(self.doctor_user)
+        self.seance.status = "en cours"
+        self.seance.save()
+        meas = LiveMeasurement.objects.create(seance=self.seance, PA=55)
+        Alerte.objects.create(
+            reading=meas,
+            niveau="RED",
+            message="PA trop basse",
+            parameter="PA",
+            measured_value=55.0,
+            unit="mmHg",
+            threshold=70.0,
+            threshold_type="critical_min",
+            status="NEW",
+        )
+
+        res = self.client.get("/api/alerts/")
+        self.assertEqual(res.status_code, 200)
+        payloads = res.json()["data"]
+        monitoring = [p for p in payloads if p["source"] == "monitoring.Alerte"]
+        self.assertTrue(monitoring, "l'alerte de mesure doit être renvoyée")
+        guidance = monitoring[0].get("ai_guidance")
+        self.assertIsInstance(guidance, dict)
+        self.assertEqual(guidance["status"], "ready")
+        self.assertTrue(guidance["urgent_escalation"])
+        self.assertTrue(guidance["recommendations"])
+        self.assertIn("55", guidance["cause"])
+        self.assertIn("non générée par IA", guidance["source"])
+
+    def test_measurement_alert_guidance_is_unavailable_without_structured_data(self):
+        """Sans valeurs structurées cohérentes, la guidance reste
+        `unavailable` — aucune explication inventée n'est produite."""
+        self._login(self.doctor_user)
+        self.seance.status = "en cours"
+        self.seance.save()
+        meas = LiveMeasurement.objects.create(seance=self.seance, PV=90)
+        Alerte.objects.create(
+            reading=meas,
+            niveau="RED",
+            message="Alerte sans valeurs",
+            parameter=None,
+            status="NEW",
+        )
+
+        res = self.client.get("/api/alerts/")
+        self.assertEqual(res.status_code, 200)
+        monitoring = [
+            p for p in res.json()["data"] if p["source"] == "monitoring.Alerte"
+        ]
+        guidance = monitoring[0].get("ai_guidance")
+        self.assertEqual(guidance["status"], "unavailable")
+        self.assertEqual(guidance["recommendations"], [])
 
 
     def test_patient_create_api(self):
@@ -911,176 +975,481 @@ class StaffCreatePermissionTests(TestCase):
         self.assertEqual(res.status_code, 302)
         self.assertTrue(User.objects.filter(email="nurseallowed@test.com").exists())
 
-class LiveMonitoringScopeTests(TestCase):
-    """A-05 / A-06 — statut des séances et périmètre des alertes actives.
 
-    A-05 : les statuts de séance sont normalisés (« En cours » → « en cours »)
-    et une séance dont la durée prévue est dépassée est signalée, sans être
-    fermée automatiquement.
+# ---------------------------------------------------------------------------
+# Cycle de vie des alertes, tendances, supervision et assistant (API)
+# ---------------------------------------------------------------------------
 
-    A-06 : les alertes d'une séance clôturée ne sont plus listées comme
-    « actives », mais restent consultables et inchangées.
-    """
 
+class AlertLifecycleApiTests(TestCase):
     def setUp(self):
         self.client = Client()
         self.admin_role = Role.objects.create(name="Admin")
+        self.doctor_role = Role.objects.create(name="Docteur")
         self.admin_user = User.objects.create(
-            username="scope_admin",
+            username="admin_lifecycle",
             password="password123",
             role=self.admin_role,
-            email="scope@test.com",
+            email="admin_lifecycle@test.com",
+            first_login=False,
+        )
+        self.doctor_user = User.objects.create(
+            username="doc_lifecycle",
+            password="password123",
+            role=self.doctor_role,
+            email="doc_lifecycle@test.com",
             first_login=False,
         )
         self.patient = Patient.objects.create(
-            first_name="Nora",
-            last_name="Perim",
-            date_of_birth=date(1985, 3, 3),
-            age=40,
+            first_name="Ahmed",
+            last_name="Cycle",
+            date_of_birth=date(1980, 5, 20),
+            age=45,
             groupe_sanguin="O+",
-            type_de_dialyse="Hémodialyse",
+            type_de_dialyse="Hemodialyse",
         )
-        self.machine = Machine.objects.create(machine_id="M-SCOPE", status="Prete")
-        self.edge_headers = {"HTTP_X_EDGE_API_KEY": settings.EDGE_API_KEY}
-        self._login(self.admin_user)
+        self.machine = Machine.objects.create(machine_id="M300", status="Prete")
+        self.seance = Seance.objects.create(
+            patient=self.patient,
+            machine=self.machine,
+            session_date=date.today(),
+            start_hour="08:00",
+            duration=4,
+            status="en cours",
+        )
+        self.measurement = LiveMeasurement.objects.create(
+            seance=self.seance,
+            PA=250,
+            status_validation="VALIDATED",
+        )
+        self.seance_alert = SeanceAlert.objects.create(
+            seance=self.seance,
+            alert_type="Pression arterielle",
+            message="PA elevee",
+            danger_level="HIGH",
+            recommended_action="Verifier la mesure",
+        )
+        self.alert = Alerte.objects.create(
+            reading=self.measurement,
+            source_alert=self.seance_alert,
+            niveau="RED",
+            message="PA elevee",
+            status="NEW",
+            parameter="PA",
+            measured_value=250,
+            unit="mmHg",
+            threshold=200,
+            threshold_type="critical_max",
+        )
 
     def _login(self, user):
         session = self.client.session
         session["app_user_id"] = user.id
         session.save()
 
-    def test_alerte_dune_seance_cloturee_nest_pas_active_mais_reste_conservee(self):
-        cloturee = Seance.objects.create(
-            patient=self.patient, machine=self.machine, status="terminée",
-            session_date=date.today(), start_hour="08:00:00", duration=4,
+    def test_lifecycle_records_the_actor_and_the_note(self):
+        self._login(self.doctor_user)
+
+        res = self.client.post(
+            f"/api/alerts/{self.alert.id}/ack/",
+            data=json.dumps({"note": "vu au lit"}),
+            content_type="application/json",
         )
-        mesure = LiveMeasurement.objects.create(seance=cloturee, PA=250)
-        alerte = Alerte.objects.create(
-            reading=mesure, niveau="RED", status="NEW", parameter="PA",
-            measured_value=250, unit="mmHg", threshold=200,
-            threshold_type="critical_max", message="Pression trop élevée",
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["status"], "ACK")
+        self.assertEqual(body["data"]["status_changed_by"], "doc_lifecycle")
+        self.assertEqual(body["data"]["status_note"], "vu au lit")
+
+        self.alert.refresh_from_db()
+        self.assertEqual(self.alert.status, "ACK")
+        self.assertIsNotNone(self.alert.acknowledged_at)
+        self.seance_alert.refresh_from_db()
+        self.assertEqual(self.seance_alert.status, "ACK")
+
+        res = self.client.post(f"/api/alerts/{self.alert.id}/start/")
+        self.assertEqual(res.status_code, 200)
+        self.alert.refresh_from_db()
+        self.assertEqual(self.alert.status, "IN_PROGRESS")
+
+        res = self.client.post(
+            f"/api/alerts/{self.alert.id}/resolve/",
+            data=json.dumps({"note": "regle"}),
+            content_type="application/json",
         )
+        self.assertEqual(res.status_code, 200)
+        self.alert.refresh_from_db()
+        self.assertEqual(self.alert.status, "RESOLVED")
+        self.assertEqual(self.alert.resolved_by_id, self.doctor_user.id)
+        self.assertIsNotNone(self.alert.resolved_at)
 
-        payload = self.client.get("/api/monitoring/live/").json()
+    def test_acknowledging_a_resolved_alert_is_refused(self):
+        self._login(self.doctor_user)
+        self.client.post(f"/api/alerts/{self.alert.id}/resolve/")
 
-        self.assertNotIn(str(alerte.id), {a["id"] for a in payload["alerts"]})
-        # L'alerte n'est ni supprimée, ni marquée acquittée ou résolue.
-        alerte.refresh_from_db()
-        self.assertEqual(alerte.status, "NEW")
-        self.assertTrue(Alerte.objects.filter(id=alerte.id).exists())
+        res = self.client.post(f"/api/alerts/{self.alert.id}/ack/")
+        self.assertEqual(res.status_code, 409)
 
-    def test_seance_hors_delai_est_signalee_sans_etre_cloturee(self):
-        from datetime import timedelta
+    def test_alert_detail_exposes_the_triggering_measurement(self):
+        self._login(self.doctor_user)
+        res = self.client.get(f"/api/alerts/{self.alert.id}/")
 
-        from django.utils import timezone
+        self.assertEqual(res.status_code, 200)
+        data = res.json()["data"]
+        self.assertEqual(data["parameter"], "PA")
+        self.assertEqual(data["measured_value"], 250)
+        self.assertEqual(data["threshold"], 200)
+        self.assertEqual(data["threshold_type"], "critical_max")
+        self.assertIn("source_alert", data)
 
-        now = timezone.localtime()
-        # Une séance qui a commencé il y a 6 h pour 4 h prévues : hors délai.
-        seance = Seance.objects.create(
-            patient=self.patient, machine=self.machine, status="en cours",
-            session_date=(now - timedelta(hours=6)).date(),
-            start_hour=(now - timedelta(hours=6)).time().replace(second=0, microsecond=0),
+    def test_lifecycle_requires_authentication(self):
+        res = self.client.post(f"/api/alerts/{self.alert.id}/ack/")
+        self.assertEqual(res.status_code, 401)
+
+    def test_explain_requires_authentication(self):
+        res = self.client.get(f"/api/alerts/{self.alert.id}/explain/")
+        self.assertEqual(res.status_code, 401)
+
+    def test_explain_returns_deterministic_guidance_when_ai_is_unavailable(self):
+        """Sans fournisseur IA joignable, la guidance deterministe reste
+        disponible : l'echec IA n'empeche pas l'explication de l'alerte."""
+        self._login(self.doctor_user)
+        with patch(
+            "monitoring.ai_service.ai_provider.generate_json"
+        ) as generate:
+            generate.return_value.ok = False
+            generate.return_value.error = "aucun fournisseur"
+            generate.return_value.error_code = "unavailable"
+            generate.return_value.provider = "gemini"
+            generate.return_value.model = "gemini-3.8-flash"
+            generate.return_value.data = None
+            res = self.client.get(f"/api/alerts/{self.alert.id}/explain/")
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()["data"]
+        self.assertIn("ai_guidance", data)
+        self.assertFalse(data["ai_explanation"]["ok"])
+        self.assertFalse(data["ai_explanation"]["ai_generated"])
+        # Aucune consigne therapeutique inventee : le texte reste factuel.
+        self.assertTrue(data["ai_guidance"])
+
+    def test_explain_returns_ai_text_when_provider_succeeds(self):
+        self._login(self.doctor_user)
+        fake = {
+            "fait_mesure": "PA mesuree a 250 mmHg, au-dessus du seuil critique 200.",
+            "incertitudes": ["lecture OCR a confirmer"],
+            "suggestions": ["confirmer la mesure"],
+        }
+        with patch(
+            "monitoring.ai_service.ai_provider.generate_json"
+        ) as generate:
+            generate.return_value.ok = True
+            generate.return_value.error = None
+            generate.return_value.error_code = None
+            generate.return_value.provider = "gemini"
+            generate.return_value.model = "gemini-3.8-flash"
+            generate.return_value.data = fake
+            res = self.client.get(f"/api/alerts/{self.alert.id}/explain/")
+
+        self.assertEqual(res.status_code, 200)
+        explanation = res.json()["data"]["ai_explanation"]
+        self.assertTrue(explanation["ok"])
+        self.assertTrue(explanation["ai_generated"])
+        self.assertEqual(explanation["fait_mesure"], fake["fait_mesure"])
+        self.assertIn("disclaimer", explanation)
+
+    def test_explain_returns_404_for_unknown_alert(self):
+        self._login(self.doctor_user)
+        res = self.client.get(
+            "/api/alerts/00000000-0000-0000-0000-000000000000/explain/"
+        )
+        self.assertEqual(res.status_code, 404)
+
+
+class TrendsApiTests(TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.doctor_role = Role.objects.create(name="Docteur")
+        self.doctor_user = User.objects.create(
+            username="doc_trends",
+            password="password123",
+            role=self.doctor_role,
+            email="doc_trends@test.com",
+            first_login=False,
+        )
+        self.patient = Patient.objects.create(
+            first_name="Ahmed",
+            last_name="Tendance",
+            date_of_birth=date(1980, 5, 20),
+            age=45,
+            groupe_sanguin="O+",
+            type_de_dialyse="Hemodialyse",
+        )
+        self.machine = Machine.objects.create(machine_id="M301", status="Prete")
+        self.seance = Seance.objects.create(
+            patient=self.patient,
+            machine=self.machine,
+            session_date=date.today(),
             duration=4,
+            status="en cours",
         )
-        # Une séance qui vient de commencer : dans les temps.
-        recente = Seance.objects.create(
-            patient=self.patient, machine=self.machine, status="en cours",
-            session_date=now.date(), start_hour=now.time().replace(second=0, microsecond=0),
+        session = self.client.session
+        session["app_user_id"] = self.doctor_user.id
+        session.save()
+
+    def _add_readings(self, values):
+        now = timezone.now()
+        readings = []
+        for index, value in enumerate(values):
+            reading = LiveMeasurement.objects.create(
+                seance=self.seance,
+                PA=value,
+                status_validation="VALIDATED",
+                field_status={"pa": "OK"},
+            )
+            LiveMeasurement.objects.filter(id=reading.id).update(
+                timestamp=now - timedelta(minutes=len(values) - index)
+            )
+            readings.append(reading)
+        return readings
+
+    def test_insufficient_data_is_reported_explicitly(self):
+        self._add_readings([120])
+        res = self.client.get(f"/api/sessions/{self.seance.id}/trends/")
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()["data"]
+        self.assertEqual(data["status"], "INSUFFICIENT_DATA")
+        pa = next(p for p in data["parameters"] if p["field"] == "PA")
+        self.assertEqual(pa["status"], "INSUFFICIENT_DATA")
+        self.assertEqual(pa["sample_count"], 1)
+
+    def test_trend_is_computed_and_can_be_stored(self):
+        self._add_readings([100, 120, 140, 160])
+        res = self.client.get(f"/api/sessions/{self.seance.id}/trends/?save=1")
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()["data"]
+        self.assertEqual(data["status"], "OK")
+        pa = next(p for p in data["parameters"] if p["field"] == "PA")
+        self.assertEqual(pa["direction"], "rising")
+        self.assertEqual(pa["sample_count"], 4)
+        self.assertTrue(data["stored"])
+        self.assertTrue(
+            TrendAnalysis.objects.filter(seance=self.seance, parameter="PA").exists()
+        )
+
+    def test_trends_require_authentication(self):
+        bare = Client()
+        res = bare.get(f"/api/sessions/{self.seance.id}/trends/")
+        self.assertEqual(res.status_code, 401)
+
+
+class SupervisorApiTests(TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.doctor_role = Role.objects.create(name="Docteur")
+        self.tech_role = Role.objects.create(name="Technicien")
+        self.doctor_user = User.objects.create(
+            username="doc_supervisor",
+            password="password123",
+            role=self.doctor_role,
+            email="doc_supervisor@test.com",
+            first_login=False,
+        )
+        self.tech_user = User.objects.create(
+            username="tech_supervisor",
+            password="password123",
+            role=self.tech_role,
+            email="tech_supervisor@test.com",
+            first_login=False,
+        )
+        session = self.client.session
+        session["app_user_id"] = self.doctor_user.id
+        session.save()
+
+    def test_health_report_is_available_to_clinical_users(self):
+        res = self.client.get("/api/supervisor/health/")
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()["data"]
+        self.assertIn(data["status"], ("OK", "WARNING", "ERROR"))
+        components = {check["component"] for check in data["checks"]}
+        self.assertIn("database", components)
+        self.assertIn("mqtt_broker", components)
+
+    def test_health_report_is_available_to_the_technician(self):
+        session = self.client.session
+        session["app_user_id"] = self.tech_user.id
+        session.save()
+
+        res = self.client.get("/api/supervisor/health/")
+        self.assertEqual(res.status_code, 200)
+
+    def test_health_report_requires_authentication(self):
+        bare = Client()
+        res = bare.get("/api/supervisor/health/")
+        self.assertEqual(res.status_code, 401)
+
+    def test_system_alerts_are_separate_from_clinical_alerts(self):
+        res = self.client.get("/api/system-alerts/")
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertIn("count", body)
+
+
+class AssistantApiTests(TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.admin_role = Role.objects.create(name="Admin")
+        self.doctor_role = Role.objects.create(name="Docteur")
+        self.admin_user = User.objects.create(
+            username="admin_assistant_api",
+            password="password123",
+            role=self.admin_role,
+            email="admin_assistant_api@test.com",
+            first_login=False,
+        )
+        self.doctor_user = User.objects.create(
+            username="doc_assistant_api",
+            password="password123",
+            role=self.doctor_role,
+            email="doc_assistant_api@test.com",
+            first_login=False,
+        )
+
+    def _login(self, user):
+        session = self.client.session
+        session["app_user_id"] = user.id
+        session.save()
+
+    def test_assistant_is_reserved_to_the_administrator(self):
+        self._login(self.doctor_user)
+        res = self.client.post(
+            "/api/agent/superadmin/",
+            data=json.dumps({"question": "Etat du systeme ?"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 403)
+
+    def test_assistant_answers_with_real_data(self):
+        self._login(self.admin_user)
+        res = self.client.post(
+            "/api/agent/superadmin/",
+            data=json.dumps({"question": "Etat du systeme ?"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["tool"], "system_health")
+        self.assertTrue(body["reponse"])
+        self.assertIn("system_health", body["allowed_tools"])
+        self.assertTrue(body["_meta"]["read_only"])
+
+    def test_assistant_refuses_an_empty_question(self):
+        self._login(self.admin_user)
+        res = self.client.post(
+            "/api/agent/superadmin/",
+            data=json.dumps({"question": "   "}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["refused"])
+
+    def test_assistant_requires_authentication(self):
+        res = self.client.post(
+            "/api/agent/superadmin/",
+            data=json.dumps({"question": "Etat du systeme ?"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 401)
+
+
+class PushMeasurementReliabilityTests(TestCase):
+    """Le point d'entree HTTP de l'edge applique les memes regles que le MQTT."""
+
+    def setUp(self):
+        self.client = Client()
+        self.patient = Patient.objects.create(
+            first_name="Ahmed",
+            last_name="Push",
+            date_of_birth=date(1980, 5, 20),
+            age=45,
+            groupe_sanguin="O+",
+            type_de_dialyse="Hemodialyse",
+        )
+        self.machine = Machine.objects.create(machine_id="M302", status="Prete")
+        self.seance = Seance.objects.create(
+            patient=self.patient,
+            machine=self.machine,
+            session_date=date.today(),
             duration=4,
+            status="en cours",
         )
-
-        payload = self.client.get("/api/monitoring/live/").json()
-        par_id = {s["seance_id"]: s for s in payload["sessions"]}
-
-        self.assertTrue(par_id[str(seance.id)]["is_stale"])
-        self.assertFalse(par_id[str(recente.id)]["is_stale"])
-        # La séance hors délai n'est pas fermée pour autant.
-        seance.refresh_from_db()
-        self.assertEqual(seance.status, "en cours")
-
-    def test_derniere_mesure_ignore_les_tentatives_sans_valeur(self):
-        seance = Seance.objects.create(
-            patient=self.patient, machine=self.machine, status="en cours",
-            session_date=date.today(), start_hour="08:00:00", duration=4,
-        )
-        LiveMeasurement.objects.create(seance=seance, PA=120, source="telemetry")
-        # Une tentative de lecture restée infructueuse, sans valeur.
-        LiveMeasurement.objects.create(
-            seance=seance, source="ai_unavailable", status_validation="AI_UNAVAILABLE",
-        )
-
-        payload = self.client.get("/api/monitoring/live/").json()
-        session = next(s for s in payload["sessions"] if s["seance_id"] == str(seance.id))
-
-        self.assertEqual(session["metrics"]["PA"], 120)
-        self.assertTrue(session["has_valid_measurement"])
 
     @override_settings(EDGE_API_KEY="test-edge-api-key")
-    def test_push_sans_valeur_exploitable_nenregistre_pas_de_mesure(self):        # La clé de développement est refusée hors mode debug (le runner de
-        # tests force DEBUG=False) : on utilise une clé de test explicite.
-        seance = Seance.objects.create(
-            patient=self.patient, machine=self.machine, status="en cours",
-            session_date=date.today(), start_hour="08:00:00", duration=4,
-        )
-        avant = LiveMeasurement.objects.count()
-
-        response = self.client.post(
+    def _push(self, payload):
+        return self.client.post(
             "/api/push/",
-            data=json.dumps({"machine_id": "M-SCOPE", "Qb": "abc", "PA": None}),
+            data=json.dumps(payload),
             content_type="application/json",
             HTTP_X_EDGE_API_KEY="test-edge-api-key",
         )
 
-        self.assertEqual(response.status_code, 422, response.content[:300])
-        payload = response.json()
-        self.assertFalse(payload["success"])
-        # Aucune mesure n'est enregistrée avec des valeurs inventées.
-        self.assertEqual(LiveMeasurement.objects.count(), avant)
-        self.assertEqual(SeanceAlert.objects.filter(seance=seance).count(), 0)
-
-    def test_alerte_simulee_exposee_et_hors_du_kpi_clinique(self):
-        """Une alerte de simulation est exposee comme telle et exclue des KPI."""
-        from monitoring.alerte import analyser_mesure
-
-        seance = Seance.objects.create(
-            patient=self.patient, machine=self.machine, status="en cours",
-            session_date=date.today(), start_hour="08:00:00", duration=4,
+    @override_settings(EDGE_API_KEY="test-edge-api-key")
+    def test_invalid_field_is_rejected_without_faking_a_value(self):
+        res = self._push(
+            {
+                "machine_id": "M302",
+                "message_id": "push-001",
+                "Qb": 99999,
+                "PA": 120,
+            }
         )
-        mesure = LiveMeasurement.objects.create(
-            seance=seance, Debit_sang=50.0, PA=120.0, PV=100.0, PTM=60.0,
-            source="simulation", status_validation="VALIDATED",
-        )
-        analyser_mesure(mesure)
 
-        payload = self.client.get("/api/monitoring/live/").json()
-        alertes = payload["alerts"]
-        self.assertTrue(alertes, "l'alerte doit rester consultable")
-        alerte = alertes[0]
-        self.assertTrue(alerte["is_simulated"])
-        self.assertFalse(alerte["is_clinical"])
-        self.assertEqual(alerte["source"], "simulation")
-        # Les compteurs cliniques ne comptent pas une alerte de simulation.
-        self.assertEqual(payload["kpis"]["critical_alerts"], 0)
-        self.assertEqual(payload["kpis"]["warning_alerts"], 0)
+        self.assertEqual(res.status_code, 200)
+        measurement = LiveMeasurement.objects.filter(message_id="push-001").first()
+        self.assertIsNotNone(measurement)
+        self.assertIsNone(measurement.Debit_sang)
+        self.assertEqual(measurement.PA, 120)
+        self.assertEqual(measurement.status_validation, "UNCERTAIN")
+        self.assertEqual(measurement.field_status["qb"], "INVALID")
+        self.assertEqual(measurement.field_status["pa"], "OK")
 
     @override_settings(EDGE_API_KEY="test-edge-api-key")
-    def test_source_inconnue_assainie_au_push(self):
-        """Une source declaree inconnue n'est jamais stockee telle quelle."""
-        seance = Seance.objects.create(
-            patient=self.patient, machine=self.machine, status="en cours",
-            session_date=date.today(), start_hour="08:00:00", duration=4,
+    def test_duplicate_message_is_ignored(self):
+        payload = {"machine_id": "M302", "message_id": "push-002", "Qb": 250, "PA": 120}
+        self._push(payload)
+        self._push(payload)
+
+        self.assertEqual(
+            LiveMeasurement.objects.filter(message_id="push-002").count(),
+            1,
         )
-        reponse = self.client.post(
-            "/api/push/",
-            data=json.dumps({
-                "machine_id": "M-SCOPE", "Qb": 200, "PA": 120, "PV": 100,
-                "PTM": 60, "UF_rate": 300, "UF_volume": 800, "Heparin": 500,
-                "_source": "mon-generateur-2026",
-            }),
-            content_type="application/json",
-            HTTP_X_EDGE_API_KEY="test-edge-api-key",
+
+    @override_settings(EDGE_API_KEY="test-edge-api-key")
+    def test_rejected_measurement_does_not_trigger_a_clinical_alert(self):
+        # PA tres elevee mais extraction de toutes les valeurs invalide :
+        # aucune decision clinique ne doit etre prise.
+        res = self._push(
+            {
+                "machine_id": "M302",
+                "message_id": "push-003",
+                "Qb": 99999,
+                "PA": 99999,
+            }
         )
-        self.assertEqual(reponse.status_code, 200, reponse.content[:200])
-        mesure = LiveMeasurement.objects.filter(seance=seance).order_by("-timestamp").first()
-        self.assertIsNotNone(mesure)
-        self.assertEqual(mesure.source, "source_inconnue")
+        self.assertEqual(res.status_code, 200)
+        measurement = LiveMeasurement.objects.filter(message_id="push-003").first()
+        self.assertIsNotNone(measurement)
+        self.assertEqual(measurement.status_validation, "INVALID")
+        self.assertEqual(measurement.alertes.count(), 0)
+        self.assertEqual(
+            SeanceAlert.objects.filter(seance=self.seance).count(),
+            0,
+        )

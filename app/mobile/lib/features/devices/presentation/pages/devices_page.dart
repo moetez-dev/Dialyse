@@ -199,7 +199,7 @@ class _DeviceCardState extends ConsumerState<_DeviceCard> {
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<int>(
-            value: _selectedMachinePk,
+            initialValue: _selectedMachinePk,
             decoration: const InputDecoration(
               labelText: 'Assigner à une machine',
             ),

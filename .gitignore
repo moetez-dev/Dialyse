@@ -1,50 +1,43 @@
-﻿venv/
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-db.sqlite3
-.env
-!.env.example
-*.log
-.DS_Store
-.idea/
-.vscode/
-app/mobile/.dart_tool/
-app/mobile/build/
-app/mobile/.flutter-plugins-dependencies
-offline_buffer.db
-
-# Node / Tailwind build
-node_modules/
-app/web/node_modules/
-app/web/.next/
-
-# Local dev credentials (never commit)
-.dev-credentials
-
-# Local secrets
-.env
-.env.*
-!.env.example
-
-# Python environment
-.venv/
+﻿# Python
 venv/
+.venv/
 env/
 __pycache__/
 *.py[cod]
 
-# Database backups
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+.env.ai
+.dev-credentials
+
+# Database backups and temporary databases
 *.sqlite3-*
+*.sqlite3.*
 *.db
+offline_buffer.db
 
 # Generated and private files
 media/
 artifacts/
 data/evaluation/
+*.log
+
+# Node / Next.js
 node_modules/
 .next/
-build/
+app/web/node_modules/
+app/web/.next/
+
+# Flutter
+app/mobile/.dart_tool/
+app/mobile/build/
+app/mobile/.flutter-plugins-dependencies/
 .dart_tool/
-*.log
+build/
+
+# IDE and OS
+.DS_Store
+.idea/
+.vscode/

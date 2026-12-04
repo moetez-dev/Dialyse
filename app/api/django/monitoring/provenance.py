@@ -21,6 +21,8 @@ SOURCE_TELEMETRY = "telemetry"            # télémétrie poussée par un géné
 SOURCE_HTTP_PUSH = "HTTP_PUSH"            # push HTTP générique
 SOURCE_SIMULATION = "simulation"          # valeurs produites par un simulateur
 SOURCE_AI_UNAVAILABLE = "ai_unavailable"  # la source n'a pas pu être lue
+SOURCE_DEMO_IMAGE_UPLOAD = "DEMO_IMAGE_UPLOAD"
+SOURCE_MQTT_IMAGE = "MQTT_IMAGE"
 
 #: Statuts de validation d'une mesure (LiveMeasurement.status_validation).
 VALIDATION_VALIDATED = "VALIDATED"        # toutes les valeurs lues sont exploitables
@@ -32,6 +34,7 @@ VALIDATION_AI_UNAVAILABLE = "AI_UNAVAILABLE"  # source illisible : aucune valeur
 #: Valeurs de `source` qui ne proviennent pas d'un générateur réel.
 SIMULATION_SOURCES = frozenset({
     SOURCE_SIMULATION,
+    SOURCE_DEMO_IMAGE_UPLOAD,
     "telemetry_sim",      # valeur par défaut historique de save_telemetry_measurement
     "simulateur",
     "simulated",
@@ -44,6 +47,8 @@ SIMULATION_MARKERS = ("simul", "_sim", "sim_")
 SOURCES_REELLES = frozenset({
     SOURCE_AI_OCR,
     SOURCE_AI_OLLAMA,
+    "gemini_vision",
+    "ollama_fallback",
     SOURCE_TELEMETRY,
     SOURCE_HTTP_PUSH,
 })
@@ -54,6 +59,7 @@ SOURCES_REELLES = frozenset({
 #: ne sont pas présentées comme cliniques.
 SOURCES_CONNUES = SOURCES_REELLES | SIMULATION_SOURCES | frozenset({
     SOURCE_AI_UNAVAILABLE,
+    SOURCE_MQTT_IMAGE,
 })
 
 #: Source attribuée à une origine déclarée que le code ne reconnaît pas.
@@ -141,6 +147,8 @@ def is_simulated(source):
     if not source:
         return False
     norm = normalise_source(source)
+    if norm.startswith("demo_"):
+        return True
     if norm in SIMULATION_SOURCES_NORMALISEES:
         return True
     return any(marker in norm for marker in SIMULATION_MARKERS)
@@ -185,6 +193,8 @@ def normalise_source_declaree(raw, defaut=SOURCE_HTTP_PUSH):
     if raw is None or str(raw).strip() == "":
         return (defaut, False)
     norm = str(raw).strip()
+    if norm.casefold().startswith("demo_"):
+        return (norm, True)
     if norm.casefold() in SOURCES_CONNUES_NORMALISEES:
         return (norm, True)
     return (SOURCE_INCONNUE, True)

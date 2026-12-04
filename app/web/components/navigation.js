@@ -19,6 +19,7 @@ export const NAV = [
       { label: 'Alertes', clinical: true, href: '/monitoring/alerts-history/', external: true, icon: 'alert-triangle', cap: null },
       { label: 'Séances', clinical: true, href: '/seances/', external: true, icon: 'calendar', cap: null },
       { label: 'Historique des séances', clinical: true, href: '/monitoring/seances-history/', external: true, icon: 'clock', cap: null },
+      { label: 'Démonstration', clinical: true, href: '/demo/', icon: 'play', cap: null },
     ],
   },
   {

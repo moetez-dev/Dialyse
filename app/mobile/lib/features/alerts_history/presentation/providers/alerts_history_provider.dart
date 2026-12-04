@@ -58,11 +58,18 @@ class AlertsHistoryNotifier extends AsyncNotifier<List<AlertHistoryEntity>> {
     state = await AsyncValue.guard(_fetch);
   }
 
-  /// Ack (NEW) or resolve (ACK) a monitoring.Alerte then reload.
-  Future<void> actOnAlert(String alertId, {required bool resolve}) async {
+  /// Cycle de vie d'une alerte : acquitter (NEW), prendre en charge (ACK),
+  /// résoudre (ACK ou IN_PROGRESS), puis recharger la liste.
+  Future<void> actOnAlert(
+    String alertId, {
+    required bool resolve,
+    bool start = false,
+  }) async {
     final repository = ref.read(alertsHistoryRepositoryProvider);
     if (resolve) {
       await repository.resolveAlert(alertId);
+    } else if (start) {
+      await repository.startAlert(alertId);
     } else {
       await repository.ackAlert(alertId);
     }

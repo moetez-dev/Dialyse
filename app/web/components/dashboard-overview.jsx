@@ -12,7 +12,7 @@ import { useEffect, useState } from 'react';
 
 import { apiRequest } from './api';
 import { Icon } from './icons';
-import { Button, Card, PageHeader, StatCard } from './ui';
+import { Badge, Button, Card, PageHeader, StatCard } from './ui';
 
 const KPIS = [
   { key: 'active_sessions', label: 'Séances en cours', icon: 'monitor-heart', tone: 'brand' },
@@ -22,9 +22,16 @@ const KPIS = [
   { key: 'patients_count', label: 'Patients suivis', icon: 'users', tone: 'neutral' },
 ];
 
+// États techniques : ce sont des contrôles d'infrastructure, pas des
+// alertes cliniques sur un patient.
+const HEALTH_TONES = { OK: 'ok', WARNING: 'warn', ERROR: 'crit' };
+const HEALTH_LABELS = { OK: 'Opérationnel', WARNING: 'Dégradé', ERROR: 'En panne' };
+
 export function DashboardOverview() {
   const [kpis, setKpis] = useState(null);
   const [error, setError] = useState('');
+  const [health, setHealth] = useState(null);
+  const [healthError, setHealthError] = useState('');
 
   useEffect(() => {
     let alive = true;
@@ -37,6 +44,18 @@ export function DashboardOverview() {
             ? "Le tableau de bord est réservé à l'administration."
             : cause.message || 'Le chargement des indicateurs a échoué.',
         );
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    apiRequest('/api/supervisor/health/')
+      .then((payload) => alive && setHealth(payload.data || null))
+      .catch(() => {
+        if (alive) setHealthError("L'état technique de la plateforme n'a pas pu être vérifié.");
       });
     return () => {
       alive = false;
@@ -87,7 +106,35 @@ export function DashboardOverview() {
         ))}
       </div>
 
-      <div className="mt-8">
+      <div className="mt-8 grid gap-6 lg:grid-cols-[1.4fr_1fr]">
+        <Card title="État de la plateforme" subtitle="Contrôles techniques : acquisition, IA, broker, base.">
+          {healthError ? (
+            <p className="text-sm text-body-soft">{healthError}</p>
+          ) : !health ? (
+            <p className="text-sm text-body-soft">Vérification en cours…</p>
+          ) : (
+            <ul className="divide-y divide-line">
+              {health.checks.map((check) => (
+                <li key={check.component} className="flex items-start justify-between gap-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-body">{check.name}</p>
+                    <p className="text-xs text-body-faint">{check.detail}</p>
+                  </div>
+                  <Badge
+                    label={HEALTH_LABELS[check.status] || check.status}
+                    tone={HEALTH_TONES[check.status] || 'neutral'}
+                    dot
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="mt-4 text-xs text-body-faint">
+            Ces contrôles portent sur l'infrastructure ; ils ne remplacent pas les
+            alertes cliniques, qui dépendent des mesures et des seuils de séance.
+          </p>
+        </Card>
+
         <Card title="Séances en direct">
           <p className="max-w-prose text-sm leading-relaxed text-body-soft">
             Les paramètres relevés par les générateurs, les alertes de seuil et

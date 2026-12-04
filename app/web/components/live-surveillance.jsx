@@ -101,6 +101,45 @@ const PARAMETER_LABELS = {
   Heparine: 'Héparine',
 };
 
+// Cycle de vie d'une alerte : NEW -> ACK -> IN_PROGRESS -> RESOLVED.
+const ALERT_STATUS_LABELS = {
+  NEW: 'Active',
+  ACK: 'Acquittée',
+  IN_PROGRESS: 'En cours',
+  RESOLVED: 'Résolue',
+};
+
+const ALERT_STATUS_TONES = {
+  NEW: 'crit',
+  ACK: 'warn',
+  IN_PROGRESS: 'brand',
+  RESOLVED: 'ok',
+};
+
+function alertStatusLabel(status) {
+  return ALERT_STATUS_LABELS[(status || '').toUpperCase()] || 'Active';
+}
+
+function alertStatusTone(status) {
+  return ALERT_STATUS_TONES[(status || '').toUpperCase()] || 'neutral';
+}
+
+// Fiabilité de la dernière mesure : une extraction en échec ou une
+// validation rejetée ne doit pas se lire comme une donnée de patient.
+function measurementReliability(session) {
+  if (!session?.has_measurement) return null;
+  if (session.extraction_status === 'FAILED') {
+    return { label: 'Extraction en échec', tone: 'crit' };
+  }
+  if (session.validation_status === 'INVALID') {
+    return { label: 'Mesure rejetée', tone: 'crit' };
+  }
+  if (session.validation_status === 'UNCERTAIN') {
+    return { label: 'Mesure incertaine', tone: 'warn' };
+  }
+  return null;
+}
+
 export function LiveSurveillance() {
   const [snapshot, setSnapshot] = useState(null);
   const [error, setError] = useState('');
@@ -166,7 +205,6 @@ export function LiveSurveillance() {
       setPendingAction(null);
     }
   }
-
   const sessions = snapshot?.sessions || [];
   const alerts = snapshot?.alerts || [];
   const kpis = snapshot?.kpis;
@@ -258,6 +296,7 @@ export function LiveSurveillance() {
                 const progress = Number.isFinite(session.progress)
                   ? Math.min(100, Math.max(0, session.progress))
                   : null;
+                const reliability = measurementReliability(session);
 
                 return (
                   <article key={session.seance_id} className="overflow-hidden rounded-card border border-line bg-surface">
@@ -339,10 +378,15 @@ export function LiveSurveillance() {
                       </div>
                     </div>
 
-                    <footer className="border-t border-line px-5 py-3 text-xs text-body-faint">
-                      {session.has_valid_measurement
-                        ? `Dernière mesure : ${formatHour(session.timestamp)} · ${session.source || 'source inconnue'}`
-                        : 'Aucune mesure valide disponible pour cette séance.'}
+                    <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-5 py-3 text-xs text-body-faint">
+                      <span>
+                        {session.has_valid_measurement
+                          ? `Dernière mesure : ${formatHour(session.timestamp)} · ${session.source || 'source inconnue'}`
+                          : 'Aucune mesure valide disponible pour cette séance.'}
+                      </span>
+                      {reliability && (
+                        <Badge label={reliability.label} tone={reliability.tone} />
+                      )}
                     </footer>
                   </article>
                 );
@@ -387,8 +431,8 @@ export function LiveSurveillance() {
                             )}
                             <StatusBadge value={severityBadgeValue(alert.niveau)} kind="alerte" dot />
                             <Badge
-                              label={alert.status === 'ACK' ? 'Acquittée' : 'Active'}
-                              tone={alert.status === 'ACK' ? 'warn' : 'neutral'}
+                              label={alertStatusLabel(alert.status)}
+                              tone={alertStatusTone(alert.status)}
                             />
                           </div>
                         </div>
@@ -445,9 +489,23 @@ export function LiveSurveillance() {
                         </div>
 
                         <div className="mt-3 flex items-center justify-between text-[11px] text-body-faint">
-                          <span>{alertLabel(alert.niveau)} · {alert.status === 'ACK' ? 'Acquittée' : 'Active'}</span>
+                          <span>
+                            {alertLabel(alert.niveau)} · {alertStatusLabel(alert.status)}
+                            {alert.escalation_level > 0
+                              ? ` · escalade ${alert.escalation_level}`
+                              : ''}
+                          </span>
                           <time>{formatDateTime(alert.timestamp)}</time>
                         </div>
+                        {alert.status_changed_by && (
+                          <p className="mt-1 text-[11px] text-body-faint">
+                            {alert.status_changed_by}
+                            {alert.status_changed_at
+                              ? ` · ${formatDateTime(alert.status_changed_at)}`
+                              : ''}
+                            {alert.status_note ? ` · ${alert.status_note}` : ''}
+                          </p>
+                        )}
                         <div className="mt-3 flex flex-wrap justify-end gap-2">
                           {alert.status === 'NEW' && (
                             <button
@@ -457,6 +515,16 @@ export function LiveSurveillance() {
                               className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-body hover:bg-surface-sunken disabled:cursor-wait disabled:opacity-60"
                             >
                               {pendingAction === `${alert.id}:ack` ? 'Acquittement…' : 'Acquitter'}
+                            </button>
+                          )}
+                          {alert.status === 'ACK' && (
+                            <button
+                              type="button"
+                              disabled={pendingAction != null}
+                              onClick={() => updateAlertStatus(alert, 'start')}
+                              className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-body hover:bg-surface-sunken disabled:cursor-wait disabled:opacity-60"
+                            >
+                              {pendingAction === `${alert.id}:start` ? 'Prise en charge…' : 'Prendre en charge'}
                             </button>
                           )}
                           <button

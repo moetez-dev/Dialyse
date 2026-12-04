@@ -66,7 +66,9 @@ class ApiEndpoints {
   // Alerts
   static const String alerts = '/api/alerts/';
   static const String alertAck = '/api/alerts/';
+  static const String alertStart = '/api/alerts/';
   static const String alertResolve = '/api/alerts/';
+  static const String alertExplain = '/api/alerts/';
 
   // Monitoring — canonical live feed is [monitoringLive] only.
   static const String monitoring = '/api/monitoring/';

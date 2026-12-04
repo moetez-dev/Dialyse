@@ -1,6 +1,6 @@
 import { ResourceList } from '../../../components/resource-list';
 
-export const metadata = { title: 'Générateurs | Dialyse Manager' };
+export const metadata = { title: 'Générateurs | PFA-Dialyse' };
 
 export default function MachinesPage() {
   return <ResourceList

@@ -279,7 +279,7 @@ def generate_simulated_reading(machine_id: str) -> dict:
         "machine_id": machine_id,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "Qb": round(random.uniform(220, 350), 1),
-        "PA": round(random.uniform(-180, -60), 1),
+        "PA": round(random.uniform(60, 220), 1),
         "PTM": round(random.uniform(40, 120), 1),
         "PV": round(random.uniform(80, 220), 1),
         "UF_volume": round(random.uniform(100, 2500), 1),

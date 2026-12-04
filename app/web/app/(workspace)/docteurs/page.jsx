@@ -1,6 +1,6 @@
 import { ResourceList } from '../../../components/resource-list';
 
-export const metadata = { title: 'Docteurs | Dialyse Manager' };
+export const metadata = { title: 'Docteurs | PFA-Dialyse' };
 
 export default function DoctorsPage() {
   return <ResourceList

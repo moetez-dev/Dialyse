@@ -1,3 +1,5 @@
+import 'alert_guidance.dart';
+
 /// One row of the "Historique des alertes" page
 /// (`monitoring/templates/alerts_history.html`, backed by GET /api/alerts/).
 class AlertHistoryEntity {
@@ -14,6 +16,10 @@ class AlertHistoryEntity {
   final String status; // NEW | ACK | RESOLVED
   final String? timestamp;
 
+  /// Deterministic explanation from the API (`ai_guidance`). Empty by default
+  /// so older payloads keep working unchanged.
+  final AlertGuidance guidance;
+
   const AlertHistoryEntity({
     required this.id,
     required this.source,
@@ -27,6 +33,7 @@ class AlertHistoryEntity {
     required this.recommendedAction,
     required this.status,
     this.timestamp,
+    this.guidance = AlertGuidance.empty,
   });
 
   bool get isNew => status == 'NEW';
@@ -35,6 +42,10 @@ class AlertHistoryEntity {
 
   bool get isMonitoringAlert =>
       source.toLowerCase().contains('monitoring');
+
+  /// A monitoring alert with a non-empty deterministic explanation.
+  bool get hasExplanation =>
+      isMonitoringAlert && guidance.hasContent;
 
   bool get isCritical {
     final a = dangerLevel.toUpperCase();
